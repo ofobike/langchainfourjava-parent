@@ -1,0 +1,104 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: langchain4j-service
+
+  datasource:
+    # 主数据源：MySQL，保留 MyBatis-Plus 和 chat_message
+    mysql:
+      url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:langchain4j}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+      username: ${MYSQL_USERNAME:root}
+      password: ${MYSQL_PASSWORD:root}
+      driver-class-name: com.mysql.cj.jdbc.Driver
+      hikari:
+        maximum-pool-size: 10
+        minimum-idle: 2
+        connection-timeout: 30000
+        max-lifetime: 1800000
+
+    # 第二数据源：PostgreSQL + pgvector，给 RAG 用
+    rag:
+      url: ${DB_URL:jdbc:postgresql://127.0.0.1:5432/langchain4j}
+      username: ${DB_USERNAME:postgres}
+      password: ${DB_PASSWORD:postgres}
+      driver-class-name: org.postgresql.Driver
+      hikari:
+        maximum-pool-size: 10
+        minimum-idle: 2
+        connection-timeout: 30000
+        max-lifetime: 1800000
+
+  # Flyway 只迁移 @FlywayDataSource 标注的 ragDataSource
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    locations: classpath:db/migration
+    validate-on-migrate: true
+    placeholders:
+      embedding_dimension: ${EMBEDDING_DIMENSION}
+
+  # MySQL chat_message 已存在时保持 never；若仍靠 schema.sql 初始化 MySQL 可改 always
+  sql:
+    init:
+      mode: never
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: 6379
+      database: 0
+      timeout: 3s
+
+  cloud:
+    nacos:
+      discovery:
+        enabled: false
+      config:
+        enabled: false
+        import-check:
+          enabled: false
+
+chat:
+  memory:
+    max-messages: 20
+    redis:
+      key-prefix: "chat:memory:v1:"
+      ttl: 24h
+      max-stored-messages: 100
+    lock:
+      key-prefix: "chat:lock:"
+      lease-time: 30s
+      wait-time: 3s
+      retry-interval: 100ms
+
+  rag:
+    table: rag_embedding
+    embedding-dimension: ${EMBEDDING_DIMENSION}
+    ingest:
+      chunk-size: 300
+      chunk-overlap: 30
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+langchain4j:
+  open-ai:
+    chat-model:
+      base-url: https://tokenrhythm.studio/v1
+      api-key: ${TOKENRHYTHM_API_KEY}
+      model-name: deepseek-v4.1-flash-1017
+      temperature: 0.2
+
+    streaming-chat-model:
+      base-url: https://tokenrhythm.studio/v1
+      api-key: ${TOKENRHYTHM_API_KEY}
+      model-name: deepseek-v4.1-flash-1017
+      temperature: 0.2
+
+    embedding-model:
+      base-url: https://tokenrhythm.studio/v1
+      api-key: ${TOKENRHYTHM_API_KEY}
+      model-name: qwen3.7-text-embedding-flash
