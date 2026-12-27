@@ -2,10 +2,14 @@ package com.chat.service.controller;
 
 import com.chat.common.api.Result;
 import com.chat.service.controller.dto.RagIngestRequest;
+import com.chat.service.service.RagIngestJobService;
 import com.chat.service.service.RagService;
 import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -21,7 +25,9 @@ import org.springframework.web.bind.annotation.RestController;
  *
  * <p>当前提供：
  * <ul>
- *   <li>{@code POST /api/rag/documents}：文档入库/更新（切分 -> 向量化 -> 写 pgvector -> 激活新版本）</li>
+ *   <li>{@code POST /api/rag/documents}：文档入库/更新（同步等待完成，适合小文档/兼容调用）</li>
+ *   <li>{@code POST /api/rag/documents/async}：文档异步入库（长任务，立即返回 202 + jobId，Worker 后台执行）</li>
+ *   <li>{@code GET /api/rag/ingest-jobs/{jobId}}：查询异步入库任务状态/进度/结果</li>
  *   <li>{@code GET /api/rag/documents}：分页查询文档列表（可按 docKey/title 关键字过滤）</li>
  *   <li>{@code DELETE /api/rag/documents/{docKey}}：删除文档及其所有版本、向量</li>
  * </ul>
@@ -35,9 +41,12 @@ public class RagController {
     private static final Logger log = LoggerFactory.getLogger(RagController.class);
 
     private final RagService ragService;
+    private final RagIngestJobService ragIngestJobService;
 
-    public RagController(RagService ragService) {
+    public RagController(RagService ragService,
+                         RagIngestJobService ragIngestJobService) {
         this.ragService = ragService;
+        this.ragIngestJobService = ragIngestJobService;
     }
 
     /**
@@ -112,6 +121,55 @@ public class RagController {
     }
 
     /**
+     * 异步入库/更新（长任务）：提交接口只落任务表并立即返回 HTTP 202 + jobId，不等待切分/embedding。
+     *
+     * <p>请求：{@code POST /api/rag/documents/async}，参数与同步接口一致：
+     * <pre>
+     * Header: Idempotency-Key: req-001（可选，提交幂等）
+     * Query : force=true（可选，强制新版本）
+     * Body  :
+     * {
+     *   "docKey": "faq-login",
+     *   "title": "登录常见问题",
+     *   "content": "……纯文本正文……"
+     * }
+     * </pre>
+     *
+     * <p>响应：HTTP 202 Accepted，Header {@code Location: /api/rag/ingest-jobs/{jobId}}，
+     * data 包含 jobId/docKey/status=PENDING/statusUrl/createdAt。后续前端轮询状态接口。
+     *
+     * <p>幂等：同 Idempotency-Key 同请求返回已有 jobId；同 key 不同请求 409；同 docKey 已有 PENDING/RUNNING 任务 409。
+     */
+    @PostMapping("/documents/async")
+    public ResponseEntity<Result<RagIngestJobService.JobSubmitResponse>> ingestAsync(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @RequestParam(defaultValue = "false") boolean force,
+            @Valid @RequestBody RagIngestRequest request) {
+        log.info("RAG async ingest request: docKey={}, title={}, contentChars={}, force={}, idempotencyKey={}",
+                request.getDocKey(), request.getTitle(), request.getContent().length(), force, idempotencyKey);
+        RagIngestJobService.JobSubmitResponse accepted = ragIngestJobService.submit(
+                request.getDocKey(), request.getTitle(), request.getContent(), force, idempotencyKey);
+        log.info("RAG async ingest accepted: jobId={}, docKey={}, status={}, idempotencyKey={}",
+                accepted.jobId(), accepted.docKey(), accepted.status(), idempotencyKey);
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .header(HttpHeaders.LOCATION, accepted.statusUrl())
+                .body(new Result<>(Result.SUCCESS_CODE, "accepted", accepted));
+    }
+
+    /**
+     * 查询异步入库任务状态：前端轮询本接口获取进度、结果或错误。
+     *
+     * <p>请求：{@code GET /api/rag/ingest-jobs/{jobId}}
+     * <p>返回 code=0 表示查询成功；任务本身状态在 data.status：
+     * PENDING/RUNNING（继续轮询）、SUCCEEDED（看 data.result）、FAILED（看 data.error）。
+     * 任务不存在返回 code=404（GlobalExceptionHandler 统一输出 HTTP 200 + code 非 0）。
+     */
+    @GetMapping("/ingest-jobs/{jobId}")
+    public Result<RagIngestJobService.JobStatus> getIngestJob(@PathVariable Long jobId) {
+        return Result.ok(ragIngestJobService.getJob(jobId));
+    }
+
+    /**
      * 分页查询文档列表，支持按 docKey / title 模糊搜索。
      *
      * <p>请求：{@code GET /api/rag/documents?keyword=faq&page=1&size=10}
@@ -159,6 +217,8 @@ public class RagController {
             @RequestParam(defaultValue = "10") int size) {
         return Result.ok(ragService.listDocuments(keyword, page, size));
     }
+
+    // 说明：任务状态查询与提交接口共用 TraceIdFilter 的 traceId；Worker 执行时会恢复提交任务时保存的 traceId。
 
     /**
      * 删除文档及其所有版本、向量（幂等：docKey 不存在也返回成功）。

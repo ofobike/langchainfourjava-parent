@@ -94,6 +94,23 @@ chat:
     cleanup:
       interval-ms: 300000
       initial-delay-ms: 60000
+    # 异步入库长任务（rag_ingest_job + Worker 轮询执行）
+    job:
+      # Worker 线程数与并发处理任务数（与 DB 任务队列背压配合）
+      worker-threads: 2
+      # 轮询 PENDING 任务间隔
+      poll-interval-ms: 2000
+      initial-delay-ms: 5000
+      # RUNNING 租约、心跳续租间隔必须小于 lease
+      lease: 10m
+      heartbeat-interval: 30s
+      # 可重试失败最多执行次数与退避基数（第 attempt 次失败后等待 retry-backoff * attempt）
+      max-attempts: 3
+      retry-backoff: 30s
+      # 回收租约过期任务/清理过期任务的周期，以及已完成任务保留时长
+      recover-interval-ms: 60000
+      recover-initial-delay-ms: 30000
+      retention: 7d
 
 mybatis-plus:
   configuration:

@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import javax.sql.DataSource;
 import java.util.List;
@@ -69,5 +70,26 @@ public class RagConfig {
                     "chat.rag.ingest.chunk-overlap must be >= 0 and < chunk-size");
         }
         return DocumentSplitters.recursive(chunkSize, chunkOverlap);
+    }
+
+    /**
+     * RAG 异步入库任务专用线程池：与 Web 请求线程隔离，有界线程数 + 无队列（由 DB 任务队列背压），
+     * Worker 通过 Semaphore 控制并发不超过 workerThreads。
+     */
+    @Bean("ragIngestExecutor")
+    public ThreadPoolTaskExecutor ragIngestExecutor(
+            @Value("${chat.rag.job.worker-threads:2}") int workerThreads) {
+        if (workerThreads < 1 || workerThreads > 16) {
+            throw new IllegalArgumentException("chat.rag.job.worker-threads must be between 1 and 16");
+        }
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(workerThreads);
+        executor.setMaxPoolSize(workerThreads);
+        executor.setQueueCapacity(0);
+        executor.setThreadNamePrefix("rag-ingest-");
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(30);
+        executor.initialize();
+        return executor;
     }
 }

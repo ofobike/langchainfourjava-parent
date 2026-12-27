@@ -155,6 +155,22 @@ public class RagService {
      */
     public IngestResult ingestText(String docKey, String title, String content,
                                    boolean force, String idempotencyKey) {
+        return ingestText(docKey, title, content, force, idempotencyKey,
+                false, IngestProgressListener.NOOP);
+    }
+
+    /**
+     * 带进度回调的入库入口（供异步任务 Worker 调用）。
+     *
+     * @param takeoverIngesting true 时允许接管“新鲜 INGESTING”版本（仅用于异步任务自身重试，避免上次 Worker
+     *                          崩溃后 version 仍停在 INGESTING 导致自己重试又返回 409）
+     * @param progressListener  切分/embedding/写入向量/激活各阶段进度回调；同步入口传 NOOP
+     */
+    public IngestResult ingestText(String docKey, String title, String content,
+                                   boolean force, String idempotencyKey,
+                                   boolean takeoverIngesting,
+                                   IngestProgressListener progressListener) {
+        IngestProgressListener listener = progressListener == null ? IngestProgressListener.NOOP : progressListener;
         validateIngestArgs(docKey, title, content);
         String normalizedKey = normalizeIdempotencyKey(idempotencyKey);
         String contentHash = sha256Hex(content);
@@ -172,14 +188,18 @@ public class RagService {
         if (normalizedKey != null) {
             IngestResult replay = claimIdempotencyOrReplay(normalizedKey, requestFingerprint, docKey, title);
             if (replay != null) {
+                listener.onTotalChunks(replay.chunkCount());
+                listener.onChunkProcessed(replay.chunkCount(), replay.chunkCount());
                 return replay;
             }
         }
 
+        listener.onPhase("RESERVING");
         // 2. 执行业务：失败时标记 FAILED（允许同 key 重试），成功时写入缓存结果
         IngestResult result;
         try {
-            result = doIngest(docKey, title, content, contentHash, contentFingerprint, force, normalizedKey);
+            result = doIngest(docKey, title, content, contentHash, contentFingerprint, force,
+                    normalizedKey, takeoverIngesting, listener);
         } catch (RuntimeException e) {
             if (normalizedKey != null) {
                 failIdempotency(normalizedKey, e);
@@ -197,8 +217,10 @@ public class RagService {
      * 再按计划复用已有结果、激活 READY 版本、或切分+向量化+激活。
      */
     private IngestResult doIngest(String docKey, String title, String content, String contentHash,
-                                  String contentFingerprint, boolean force, String idempotencyKey) {
-        VersionPlan plan = reserveOrReuseVersion(docKey, title, contentHash, contentFingerprint, force, idempotencyKey);
+                                  String contentFingerprint, boolean force, String idempotencyKey,
+                                  boolean takeoverIngesting, IngestProgressListener progressListener) {
+        VersionPlan plan = reserveOrReuseVersion(docKey, title, contentHash, contentFingerprint,
+                force, idempotencyKey, takeoverIngesting);
 
         switch (plan.action()) {
             case REUSE_ACTIVE -> {
@@ -208,9 +230,12 @@ public class RagService {
                                 + "reused=true, idempotencyKey={}",
                         docKey, plan.documentId(), plan.version(), plan.versionId(), plan.chunkCount(),
                         contentFingerprint, idempotencyKey);
+                progressListener.onTotalChunks(plan.chunkCount());
+                progressListener.onChunkProcessed(plan.chunkCount(), plan.chunkCount());
                 return new IngestResult(plan.documentId(), plan.version(), plan.chunkCount(), true);
             }
             case REUSE_READY -> {
+                progressListener.onPhase("ACTIVATING");
                 // 上次写入完成但没来得及激活（进程中断）：直接激活，不重新 embedding
                 Integer previousActiveVersion;
                 try {
@@ -226,11 +251,14 @@ public class RagService {
                                 + "reused=true, previousActiveVersion={}, idempotencyKey={}",
                         docKey, plan.documentId(), plan.version(), plan.versionId(), plan.chunkCount(),
                         contentFingerprint, previousActiveVersion, idempotencyKey);
+                progressListener.onTotalChunks(plan.chunkCount());
+                progressListener.onChunkProcessed(plan.chunkCount(), plan.chunkCount());
                 return new IngestResult(plan.documentId(), plan.version(), plan.chunkCount(), true);
             }
             case NEW_VERSION, RETRY_VERSION -> {
                 try {
                     if (plan.action() == PlanAction.RETRY_VERSION) {
+                        progressListener.onPhase("CLEANING");
                         // 失败/僵尸版本重跑：先清掉该版本可能残留的部分向量，再用确定性 embeddingId 重写
                         log.info("RAG retry vector cleanup: docKey={}, version={}, versionId={}, reason={}",
                                 docKey, plan.version(), plan.versionId(), plan.reason());
@@ -238,9 +266,13 @@ public class RagService {
                     }
 
                     // 事务外：切分 + 逐段 embedding + 写 pgvector（metadata 带 doc_key/version/index）
+                    progressListener.onPhase("SPLITTING");
                     List<TextSegment> segments = splitIntoSegments(docKey, plan.version(), content);
-                    embedAndStore(docKey, plan.version(), segments);
+                    progressListener.onTotalChunks(segments.size());
+                    progressListener.onPhase("EMBEDDING");
+                    embedAndStore(docKey, plan.version(), segments, progressListener);
                     int chunkCount = segments.size();
+                    progressListener.onPhase("ACTIVATING");
                     log.info("RAG ingest vectors written: docKey={}, version={}, chunkCount={}, "
                                     + "strategy=deterministicEmbeddingId, action={}",
                             docKey, plan.version(), chunkCount, plan.action());
@@ -283,9 +315,11 @@ public class RagService {
      * </ol>
      */
     private VersionPlan reserveOrReuseVersion(String docKey, String title, String contentHash,
-                                             String contentFingerprint, boolean force, String idempotencyKey) {
+                                             String contentFingerprint, boolean force, String idempotencyKey,
+                                             boolean takeoverIngesting) {
         VersionPlan plan = ragTransactionTemplate.execute(status ->
-                planVersionInTransaction(docKey, title, contentHash, contentFingerprint, force, idempotencyKey));
+                planVersionInTransaction(docKey, title, contentHash, contentFingerprint, force,
+                        idempotencyKey, takeoverIngesting));
         if (plan == null) {
             throw new BusinessException(500, "分配文档版本失败");
         }
@@ -293,7 +327,8 @@ public class RagService {
     }
 
     private VersionPlan planVersionInTransaction(String docKey, String title, String contentHash,
-                                                 String contentFingerprint, boolean force, String idempotencyKey) {
+                                                 String contentFingerprint, boolean force, String idempotencyKey,
+                                                 boolean takeoverIngesting) {
         LocalDateTime now = LocalDateTime.now();
 
         // 1) 首次入库：原子插入文档行（已存在则返回 null），新文档不可能有历史版本
@@ -372,8 +407,9 @@ public class RagService {
             // 3.3) 命中 INGESTING：新鲜的说明同内容正在并发入库 -> 409；超过 stale-timeout 视为僵尸版本接管重跑
             if (ingestingMatch != null) {
                 LocalDateTime staleCutoff = now.minus(staleTimeout);
-                boolean stale = ingestingMatch.getUpdatedAt() != null
-                        && ingestingMatch.getUpdatedAt().isBefore(staleCutoff);
+                boolean stale = takeoverIngesting
+                        || (ingestingMatch.getUpdatedAt() != null
+                        && ingestingMatch.getUpdatedAt().isBefore(staleCutoff));
                 if (!stale) {
                     log.warn("RAG ingest content idempotency conflict: docKey={}, documentId={}, version={}, "
                                     + "versionId={}, status=INGESTING, updatedAt={}, fingerprint={}, "
@@ -620,6 +656,24 @@ public class RagService {
     public record DocumentPage(List<DocumentSummary> items, long total, int page, int size) {
     }
 
+    /**
+     * 入库进度回调接口，默认全部为空操作；同步入库使用 {@link #NOOP}，异步任务 Worker 用其更新任务进度。
+     */
+    public interface IngestProgressListener {
+
+        IngestProgressListener NOOP = new IngestProgressListener() {
+        };
+
+        default void onPhase(String phase) {
+        }
+
+        default void onTotalChunks(int totalChunks) {
+        }
+
+        default void onChunkProcessed(int processedChunks, int totalChunks) {
+        }
+    }
+
     /** 短事务对本次入库给出的执行计划。 */
     private enum PlanAction {
         /** 命中现有 ACTIVE 版本：直接返回，不重新 embedding */
@@ -797,7 +851,8 @@ public class RagService {
      *   <li>metadata 的 "index" 生成 chunk_index 列，V2 唯一索引 (doc_key, version, chunk_index) 兜底防重复。</li>
      * </ul>
      */
-    private void embedAndStore(String docKey, int version, List<TextSegment> segments) {
+    private void embedAndStore(String docKey, int version, List<TextSegment> segments,
+                               IngestProgressListener progressListener) {
         List<String> embeddingIds = new ArrayList<>(segments.size());
         List<Embedding> embeddings = new ArrayList<>(segments.size());
 
@@ -810,8 +865,10 @@ public class RagService {
             embeddings.add(embedding);
             log.debug("RAG vector prepared: docKey={}, version={}, chunkIndex={}, embeddingId={}, textChars={}",
                     docKey, version, chunkIndex, embeddingId, segment.text() == null ? 0 : segment.text().length());
+            progressListener.onChunkProcessed(i + 1, segments.size());
         }
 
+        progressListener.onPhase("WRITING_VECTORS");
         // PgVector 的 addAll(ids, embeddings, segments) 使用 INSERT ... ON CONFLICT (embedding_id) DO UPDATE，
         // 相同 deterministic embeddingId 重跑时覆盖旧向量而不是新增；一次批量写入减少连接/往返开销
         embeddingStore.addAll(embeddingIds, embeddings, segments);
@@ -911,7 +968,7 @@ public class RagService {
 
     // ==================== 校验 / 工具方法 ====================
 
-    private static String normalizeIdempotencyKey(String idempotencyKey) {
+    static String normalizeIdempotencyKey(String idempotencyKey) {
         if (idempotencyKey == null) {
             return null;
         }
@@ -941,7 +998,7 @@ public class RagService {
         }
     }
 
-    private static void validateIngestArgs(String docKey, String title, String content) {
+    static void validateIngestArgs(String docKey, String title, String content) {
         validateDocKey(docKey);
         if (title == null || title.isBlank() || title.length() > 255) {
             throw new BusinessException(400, "title 不能为空且长度不能超过 255");
@@ -952,7 +1009,7 @@ public class RagService {
     }
 
     /** 计算 UTF-8 文本的 SHA-256 十六进制小写摘要（64 位） */
-    private static String sha256Hex(String content) {
+    static String sha256Hex(String content) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] hash = digest.digest(content.getBytes(StandardCharsets.UTF_8));
@@ -962,7 +1019,7 @@ public class RagService {
         }
     }
 
-    private static String truncate(String message, int maxLength) {
+    static String truncate(String message, int maxLength) {
         if (message == null || message.isBlank()) {
             return "unknown error";
         }

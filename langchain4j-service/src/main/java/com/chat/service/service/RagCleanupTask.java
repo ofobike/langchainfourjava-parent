@@ -6,6 +6,7 @@ import com.chat.dao.rag.entity.RagDocumentVersionStatus;
 import com.chat.dao.rag.mapper.RagDocumentMapper;
 import com.chat.dao.rag.mapper.RagDocumentVersionMapper;
 import com.chat.dao.rag.mapper.RagIngestIdempotencyMapper;
+import com.chat.dao.rag.mapper.RagIngestJobMapper;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import org.slf4j.Logger;
@@ -43,12 +44,14 @@ public class RagCleanupTask {
     private final RagDocumentMapper ragDocumentMapper;
     private final RagDocumentVersionMapper ragDocumentVersionMapper;
     private final RagIngestIdempotencyMapper ragIngestIdempotencyMapper;
+    private final RagIngestJobMapper ragIngestJobMapper;
     private final EmbeddingStore<TextSegment> embeddingStore;
     private final Duration staleTimeout;
 
     public RagCleanupTask(RagDocumentMapper ragDocumentMapper,
                           RagDocumentVersionMapper ragDocumentVersionMapper,
                           RagIngestIdempotencyMapper ragIngestIdempotencyMapper,
+                          RagIngestJobMapper ragIngestJobMapper,
                           @Qualifier("embeddingStore") EmbeddingStore<TextSegment> embeddingStore,
                           @Value("${chat.rag.ingest.stale-timeout:30m}") Duration staleTimeout) {
         if (staleTimeout == null || staleTimeout.toMillis() <= 0) {
@@ -57,6 +60,7 @@ public class RagCleanupTask {
         this.ragDocumentMapper = ragDocumentMapper;
         this.ragDocumentVersionMapper = ragDocumentVersionMapper;
         this.ragIngestIdempotencyMapper = ragIngestIdempotencyMapper;
+        this.ragIngestJobMapper = ragIngestJobMapper;
         this.embeddingStore = embeddingStore;
         this.staleTimeout = staleTimeout;
     }
@@ -85,6 +89,16 @@ public class RagCleanupTask {
                 if (docKey == null) {
                     log.warn("RAG stale ingesting version has no document row: versionId={}, documentId={}",
                             version.getId(), version.getDocumentId());
+                    continue;
+                }
+
+                // 异步入库任务正在执行时，即使版本 updated_at 很老也不能判僵尸：Worker 会续租 job，
+                // 等任务结束后若仍残留 INGESTING，再由下一轮清理任务处理。
+                long runningJobs = ragIngestJobMapper.countRunningByDocKey(docKey);
+                if (runningJobs > 0) {
+                    log.debug("RAG stale ingesting version skipped because async job is running: docKey={}, "
+                                    + "version={}, versionId={}, runningJobs={}",
+                            docKey, version.getVersion(), version.getId(), runningJobs);
                     continue;
                 }
 
