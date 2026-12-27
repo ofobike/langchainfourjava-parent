@@ -1,6 +1,12 @@
 package com.chat.common.api;
 
+/**
+ * 统一响应结构：code = 0 表示成功，非 0 表示业务/系统错误。
+ */
 public class Result<T> {
+
+    public static final int SUCCESS_CODE = 0;
+    public static final String SUCCESS_MESSAGE = "ok";
 
     private int code;
     private String message;
@@ -15,8 +21,12 @@ public class Result<T> {
         this.data = data;
     }
 
+    public static <T> Result<T> ok() {
+        return new Result<>(SUCCESS_CODE, SUCCESS_MESSAGE, null);
+    }
+
     public static <T> Result<T> ok(T data) {
-        return new Result<>(0, "ok", data);
+        return new Result<>(SUCCESS_CODE, SUCCESS_MESSAGE, data);
     }
 
     public static <T> Result<T> fail(int code, String message) {

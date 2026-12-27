@@ -15,6 +15,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -25,7 +26,6 @@ import java.util.function.Supplier;
 public class RedisConversationLock {
 
     private static final Logger log = LoggerFactory.getLogger(RedisConversationLock.class);
-    private static final int MAX_ID_LENGTH = 128;
 
     private static final DefaultRedisScript<Long> RELEASE_SCRIPT = new DefaultRedisScript<>(
             "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
@@ -70,6 +70,9 @@ public class RedisConversationLock {
         });
     }
 
+    /**
+     * 同步执行 {@code action}，期间独占该会话锁；锁等待超时抛 {@link ConversationLockTimeoutException}。
+     */
     public <T> T execute(Object conversationId, Supplier<T> action) {
         try (LockHandle ignored = acquire(conversationId)) {
             return action.get();
@@ -78,6 +81,7 @@ public class RedisConversationLock {
 
     /**
      * 获取会话锁并在调用方关闭句柄时释放，用于流式响应这类跨回调的生命周期。
+     * 调用方必须在所有终态路径（成功/失败/启动异常）调用 {@link LockHandle#close()}。
      */
     public LockHandle acquire(Object conversationId) {
         String key = key(conversationId);
@@ -124,15 +128,7 @@ public class RedisConversationLock {
     }
 
     private String key(Object conversationId) {
-        if (conversationId == null) {
-            throw new IllegalArgumentException("conversationId must not be null");
-        }
-        String id = String.valueOf(conversationId);
-        if (id.isBlank() || id.length() > MAX_ID_LENGTH
-                || id.chars().anyMatch(c -> c < 0x20 || c == 0x7f)) {
-            throw new IllegalArgumentException("Invalid conversationId");
-        }
-        return keyPrefix + id;
+        return RedisConversationKeys.build(keyPrefix, conversationId);
     }
 
     @PreDestroy
@@ -150,7 +146,7 @@ public class RedisConversationLock {
         private final String key;
         private final String token;
         private final ScheduledFuture<?> renewal;
-        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        private final AtomicBoolean closed = new AtomicBoolean();
 
         private LockHandleImpl(String key, String token, ScheduledFuture<?> renewal) {
             this.key = key;

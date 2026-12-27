@@ -5,6 +5,11 @@ spring:
   application:
     name: langchain4j-service
 
+  # 控制台日志强制输出 ANSI 颜色（Windows 下 Boot 默认探测会关闭颜色）；文件日志不加颜色码
+  output:
+    ansi:
+      enabled: always
+
   datasource:
     # 主数据源：MySQL，保留 MyBatis-Plus 和 chat_message
     mysql:
@@ -51,15 +56,6 @@ spring:
       database: 0
       timeout: 3s
 
-  cloud:
-    nacos:
-      discovery:
-        enabled: false
-      config:
-        enabled: false
-        import-check:
-          enabled: false
-
 chat:
   memory:
     max-messages: 20
@@ -73,12 +69,31 @@ chat:
       wait-time: 3s
       retry-interval: 100ms
 
+  # 大模型请求/响应的提示词与结果日志（LlmLoggingListener，方案 B）
+  llm-logging:
+    # 是否打印每次 LLM 调用的 prompt 消息与模型参数、回复文本与 token 用量；生产环境可按需设为 false
+    enabled: true
+    # 单条日志中 prompt/response 文本最大字符数，超出截断，防止日志体积过大
+    max-payload-length: 2000
+
   rag:
     table: rag_embedding
     embedding-dimension: ${EMBEDDING_DIMENSION}
     ingest:
       chunk-size: 300
       chunk-overlap: 30
+      # 版本停在 INGESTING 超过该时长视为僵尸：定时任务置 FAILED 并清理向量；相同内容重试时复用该版本重跑
+      stale-timeout: 30m
+    # 请求级幂等（HTTP 头 Idempotency-Key）
+    idempotency:
+      # SUCCEEDED 结果保留时长；过期后可被新请求覆盖并被定时任务清理
+      ttl: 24h
+      # PROCESSING 租约；进程崩溃后超过租约可被同 key 请求接管重试
+      lease: 10m
+    # 定时清理任务（RagCleanupTask）
+    cleanup:
+      interval-ms: 300000
+      initial-delay-ms: 60000
 
 mybatis-plus:
   configuration:
@@ -88,6 +103,7 @@ langchain4j:
   open-ai:
     chat-model:
       base-url: https://tokenrhythm.studio/v1
+      # 通过环境变量 TOKENRHYTHM_API_KEY 注入，禁止把真实 key 提交到仓库
       api-key: ${TOKENRHYTHM_API_KEY}
       model-name: deepseek-v4.1-flash-1017
       temperature: 0.2

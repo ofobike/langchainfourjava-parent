@@ -22,7 +22,6 @@ import java.util.List;
 public class RedisChatMemoryStore implements ChatMemoryStore {
 
     private static final Logger log = LoggerFactory.getLogger(RedisChatMemoryStore.class);
-    private static final int MAX_ID_LENGTH = 128;
 
     private final StringRedisTemplate redisTemplate;
     private final String keyPrefix;
@@ -88,14 +87,6 @@ public class RedisChatMemoryStore implements ChatMemoryStore {
     }
 
     private String key(Object memoryId) {
-        if (memoryId == null) {
-            throw new IllegalArgumentException("conversationId must not be null");
-        }
-        String id = String.valueOf(memoryId);
-        if (id.isBlank() || id.length() > MAX_ID_LENGTH
-                || id.chars().anyMatch(c -> c < 0x20 || c == 0x7f)) {
-            throw new IllegalArgumentException("Invalid conversationId");
-        }
-        return keyPrefix + id;
+        return RedisConversationKeys.build(keyPrefix, memoryId);
     }
 }

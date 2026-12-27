@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration scan="false">
+
+    <!-- 注册 Spring Boot 的 clr（颜色）/ wEx（异常栈）转换器 -->
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+    <!--
+        纯文本格式（写入文件，不带 ANSI 转义符，方便 grep / ELK 采集）：
+        每行都带 MDC 中的 traceId（由 TraceIdFilter 在请求入口写入），无 traceId 时显示 -。
+    -->
+    <property name="PLAIN_LOG_PATTERN"
+              value="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] [traceId=%X{traceId:--}] %logger{36} - %msg%n%wEx"/>
+
+    <!--
+        控制台彩色格式（IDEA Run Console / Windows Terminal / Git Bash 都能显示颜色）：
+        - 时间：faint 灰
+        - 级别：%clr 不指定颜色时按级别自动着色（ERROR 红、WARN 黄、INFO/DEBUG/TRACE 绿）
+        - 线程：magenta
+        - traceId：cyan
+        - logger：faint 灰
+        注意：%clr 输出的是 ANSI 转义序列（\u001b[32m 等）。如果让 FILE appender 也用这个格式，
+        文件里会写入 ANSI 控制符：grep 文本仍能匹配，但部分日志平台/编辑器会把控制符当成乱码。
+        如果确实要求“日志文件内容也带颜色”，把下面 FILE appender 的 <pattern> 改成 ${COLOR_LOG_PATTERN} 即可。
+    -->
+    <property name="COLOR_LOG_PATTERN"
+              value="%clr(%d{yyyy-MM-dd HH:mm:ss.SSS}){faint} %clr(%-5level) %clr([%thread]){magenta} %clr([traceId=%X{traceId:--}]){cyan} %clr(%logger{36}){faint} - %msg%n%wEx"/>
+
+    <!-- 日志目录，默认项目工作目录下 logs/，可用环境变量 LOG_PATH 覆盖 -->
+    <property name="LOG_PATH" value="${LOG_PATH:-logs}"/>
+
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>${COLOR_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/langchain4j-service.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/langchain4j-service.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>50MB</maxFileSize>
+            <maxHistory>15</maxHistory>
+            <totalSizeCap>1GB</totalSizeCap>
+        </rollingPolicy>
+        <encoder>
+            <!-- 如需文件内容也带 ANSI 颜色码，把 ${PLAIN_LOG_PATTERN} 改成 ${COLOR_LOG_PATTERN} -->
+            <pattern>${PLAIN_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="CONSOLE"/>
+        <appender-ref ref="FILE"/>
+    </root>
+</configuration>

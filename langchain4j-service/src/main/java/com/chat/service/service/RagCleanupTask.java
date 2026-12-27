@@ -1,0 +1,142 @@
+package com.chat.service.service;
+
+import com.chat.dao.rag.entity.RagDocumentEntity;
+import com.chat.dao.rag.entity.RagDocumentVersionEntity;
+import com.chat.dao.rag.entity.RagDocumentVersionStatus;
+import com.chat.dao.rag.mapper.RagDocumentMapper;
+import com.chat.dao.rag.mapper.RagDocumentVersionMapper;
+import com.chat.dao.rag.mapper.RagIngestIdempotencyMapper;
+import dev.langchain4j.data.segment.TextSegment;
+import dev.langchain4j.store.embedding.EmbeddingStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.List;
+
+import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metadataKey;
+
+/**
+ * RAG 幂等/失败恢复定时清理任务（@EnableScheduling 在 ChatServiceApplication 开启）。
+ *
+ * <p>每轮做两件事：
+ * <ol>
+ *   <li>扫描超时仍为 INGESTING 的僵尸版本（updated_at 早于 now - staleTimeout）：
+ *       先清理该版本残留向量（失败则保留 INGESTING 让下一轮重试），再置 FAILED；
+ *       之后客户端用相同内容重试时会命中「失败版本复用」逻辑，复用同一 version 重跑。</li>
+ *   <li>删除过期的 Idempotency-Key 记录（expires_at < now），防止幂等表无限增长。</li>
+ * </ol>
+ *
+ * <p>日志内容：每条僵尸版本处理结果（含 vectorCleanupOk）、每轮汇总（仅当有动作时打 INFO，否则 DEBUG）；
+ * 所有日志自动带 TraceIdFilter 的 traceId（调度线程无请求上下文时显示 -）。
+ */
+@Component
+public class RagCleanupTask {
+
+    private static final Logger log = LoggerFactory.getLogger(RagCleanupTask.class);
+
+    private final RagDocumentMapper ragDocumentMapper;
+    private final RagDocumentVersionMapper ragDocumentVersionMapper;
+    private final RagIngestIdempotencyMapper ragIngestIdempotencyMapper;
+    private final EmbeddingStore<TextSegment> embeddingStore;
+    private final Duration staleTimeout;
+
+    public RagCleanupTask(RagDocumentMapper ragDocumentMapper,
+                          RagDocumentVersionMapper ragDocumentVersionMapper,
+                          RagIngestIdempotencyMapper ragIngestIdempotencyMapper,
+                          @Qualifier("embeddingStore") EmbeddingStore<TextSegment> embeddingStore,
+                          @Value("${chat.rag.ingest.stale-timeout:30m}") Duration staleTimeout) {
+        if (staleTimeout == null || staleTimeout.toMillis() <= 0) {
+            throw new IllegalArgumentException("chat.rag.ingest.stale-timeout must be positive");
+        }
+        this.ragDocumentMapper = ragDocumentMapper;
+        this.ragDocumentVersionMapper = ragDocumentVersionMapper;
+        this.ragIngestIdempotencyMapper = ragIngestIdempotencyMapper;
+        this.embeddingStore = embeddingStore;
+        this.staleTimeout = staleTimeout;
+    }
+
+    /**
+     * 定时清理：默认首次延迟 60s、每 5 分钟执行一次（可配置）。
+     */
+    @Scheduled(fixedDelayString = "${chat.rag.cleanup.interval-ms:300000}",
+            initialDelayString = "${chat.rag.cleanup.initial-delay-ms:60000}")
+    public void cleanup() {
+        long startMs = System.currentTimeMillis();
+        int staleScanned = 0;
+        int markedFailed = 0;
+        int vectorCleanupFailed = 0;
+        int expiredIdempotencyDeleted = 0;
+
+        try {
+            // 1. 超时仍为 INGESTING 的僵尸版本
+            LocalDateTime cutoff = LocalDateTime.now().minus(staleTimeout);
+            List<RagDocumentVersionEntity> staleVersions = ragDocumentVersionMapper.selectStaleIngesting(cutoff);
+            staleScanned = staleVersions.size();
+
+            for (RagDocumentVersionEntity version : staleVersions) {
+                RagDocumentEntity document = ragDocumentMapper.selectById(version.getDocumentId());
+                String docKey = document == null ? null : document.getDocKey();
+                if (docKey == null) {
+                    log.warn("RAG stale ingesting version has no document row: versionId={}, documentId={}",
+                            version.getId(), version.getDocumentId());
+                    continue;
+                }
+
+                // 先清理该版本残留向量；失败则保留 INGESTING，等下一轮定时任务重试清理
+                try {
+                    embeddingStore.removeAll(metadataKey("doc_key").isEqualTo(docKey)
+                            .and(metadataKey("version").isEqualTo(version.getVersion())));
+                } catch (RuntimeException e) {
+                    vectorCleanupFailed++;
+                    log.warn("RAG stale ingesting vector cleanup failed, will retry next run: docKey={}, "
+                                    + "version={}, versionId={}, updatedAt={}",
+                            docKey, version.getVersion(), version.getId(), version.getUpdatedAt(), e);
+                    continue;
+                }
+
+                try {
+                    ragDocumentVersionMapper.updateStatus(version.getId(), RagDocumentVersionStatus.FAILED,
+                            truncate("入库超时：版本处于 INGESTING 超过 " + staleTimeout + "，被定时任务置 FAILED", 500));
+                    markedFailed++;
+                    log.info("RAG stale ingesting version marked FAILED: docKey={}, version={}, versionId={}, "
+                                    + "updatedAt={}, staleTimeout={}, vectorCleanupOk=true, action=reusable by retry",
+                            docKey, version.getVersion(), version.getId(), version.getUpdatedAt(), staleTimeout);
+                } catch (RuntimeException e) {
+                    log.error("RAG stale ingesting mark FAILED failed: docKey={}, version={}, versionId={}",
+                            docKey, version.getVersion(), version.getId(), e);
+                }
+            }
+
+            // 2. 清理过期的 Idempotency-Key 记录
+            expiredIdempotencyDeleted = ragIngestIdempotencyMapper.deleteExpired(LocalDateTime.now());
+            if (expiredIdempotencyDeleted > 0) {
+                log.info("RAG expired idempotency records deleted: count={}", expiredIdempotencyDeleted);
+            }
+
+            long costMs = System.currentTimeMillis() - startMs;
+            if (staleScanned > 0 || expiredIdempotencyDeleted > 0) {
+                log.info("RAG cleanup run finished: staleScanned={}, markedFailed={}, vectorCleanupFailed={}, "
+                                + "expiredIdempotencyDeleted={}, costMs={}",
+                        staleScanned, markedFailed, vectorCleanupFailed, expiredIdempotencyDeleted, costMs);
+            } else {
+                log.debug("RAG cleanup run: nothing to clean, costMs={}", costMs);
+            }
+        } catch (RuntimeException e) {
+            // 调度任务异常必须兜底，否则后续调度可能停止
+            log.error("RAG cleanup run failed", e);
+        }
+    }
+
+    private static String truncate(String message, int maxLength) {
+        if (message == null || message.isBlank()) {
+            return "unknown error";
+        }
+        return message.length() <= maxLength ? message : message.substring(0, maxLength);
+    }
+}

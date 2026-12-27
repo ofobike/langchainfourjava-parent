@@ -6,6 +6,9 @@ import com.baomidou.mybatisplus.annotation.TableName;
 
 import java.time.LocalDateTime;
 
+/**
+ * MySQL 表 chat_message：对话消息流水（user / assistant）。
+ */
 @TableName("chat_message")
 public class ChatMessageEntity {
 
