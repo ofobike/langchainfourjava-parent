@@ -121,6 +121,8 @@ public class RagService {
     private final RagIngestIdempotencyMapper ragIngestIdempotencyMapper;
     private final RagChunkEmbeddingCacheMapper ragChunkEmbeddingCacheMapper;
     private final RagDocumentChunker ragDocumentChunker;
+    /** 检索查询改写器：embedding 前对用户问题做规则清洗和可选大模型改写，失败自动回退原始问题 */
+    private final RagQueryRewriter ragQueryRewriter;
     private final EmbeddingModel embeddingModel;
     private final EmbeddingStore<TextSegment> embeddingStore;
     private final TransactionTemplate ragTransactionTemplate;
@@ -148,6 +150,7 @@ public class RagService {
                       RagIngestIdempotencyMapper ragIngestIdempotencyMapper,
                       RagChunkEmbeddingCacheMapper ragChunkEmbeddingCacheMapper,
                       RagDocumentChunker ragDocumentChunker,
+                      RagQueryRewriter ragQueryRewriter,
                       EmbeddingModel embeddingModel,
                       @Qualifier("embeddingStore") EmbeddingStore<TextSegment> embeddingStore,
                       @Qualifier("ragTransactionManager") PlatformTransactionManager ragTransactionManager,
@@ -205,6 +208,7 @@ public class RagService {
         this.ragIngestIdempotencyMapper = ragIngestIdempotencyMapper;
         this.ragChunkEmbeddingCacheMapper = ragChunkEmbeddingCacheMapper;
         this.ragDocumentChunker = ragDocumentChunker;
+        this.ragQueryRewriter = ragQueryRewriter;
         this.embeddingModel = embeddingModel;
         this.embeddingStore = embeddingStore;
         // 绑定 RAG 数据源（PostgreSQL）的事务管理器；不要用 @Primary 的 MySQL 事务管理器
@@ -1663,6 +1667,9 @@ public class RagService {
      * (doc_key = ? AND version = active_version) 的过滤条件，
      * 避免召回已归档旧版本的向量。
      *
+     * <p>查询改写：embedding 之前通过 {@link RagQueryRewriter} 做规则清洗和可选大模型单次改写；
+     * 改写失败会自动回退原始问题，因此检索接口可用性不依赖改写是否成功。
+     *
      * <p>注意：PgVectorEmbeddingStore 返回的 score 是归一化余弦分数，
      * 范围 0~1（原始余弦相似度 = 2 * score - 1）；minScore 按这个 score 过滤。
      */
@@ -1704,40 +1711,49 @@ public class RagService {
             }
         }
         if (activeVersionByDocKey.isEmpty()) {
-            log.info("RAG search skipped: no active documents, docKey={}, queryChars={}",
+            log.info("RAG 检索跳过: 没有可检索的 ACTIVE 文档, docKey={}, 原始问题长度={}",
                     normalizedDocKey, normalizedQuery.length());
             return List.of();
         }
 
-        // 3. 构造过滤条件：每篇文档的 doc_key + 当前 active_version 必须同时匹配
+        // 3. 查询改写：把用户原始问题加工成更适合向量检索的查询；失败时由改写器内部回退原始问题
+        RagQueryRewriter.RewriteResult rewriteResult =
+                ragQueryRewriter.rewrite(normalizedQuery, normalizedDocKey);
+        String retrievalQuery = rewriteResult.effectiveQuery();
+        log.info("RAG 检索使用查询改写结果: docKey={}, 原始问题长度={}, 检索查询长度={}, 策略={}, 是否回退={}",
+                normalizedDocKey, normalizedQuery.length(), retrievalQuery.length(),
+                rewriteResult.strategyLabel(), rewriteResult.fallback());
+
+        // 4. 构造过滤条件：每篇文档的 doc_key + 当前 active_version 必须同时匹配
         Filter activeVersionFilter = buildActiveVersionFilter(activeDocuments);
 
-        // 4. 问题向量化：必须和入库使用同一个 EmbeddingModel/维度
+        // 5. 问题向量化：必须和入库使用同一个 EmbeddingModel/维度；使用改写后的检索查询
         long embedStartNanos = System.nanoTime();
         Embedding queryEmbedding;
         try {
-            Response<Embedding> response = embeddingModel.embed(normalizedQuery);
+            Response<Embedding> response = embeddingModel.embed(retrievalQuery);
             queryEmbedding = response == null ? null : response.content();
         } catch (RuntimeException e) {
-            log.error("RAG search query embedding failed: docKey={}, queryChars={}, activeDocs={}",
-                    normalizedDocKey, normalizedQuery.length(), activeVersionByDocKey.size(), e);
+            log.error("RAG 检索问题向量化失败: docKey={}, 原始问题长度={}, 检索查询长度={}, 活跃文档数={}",
+                    normalizedDocKey, normalizedQuery.length(), retrievalQuery.length(),
+                    activeVersionByDocKey.size(), e);
             throw new BusinessException(500, "向量检索失败: 问题向量化失败", e);
         }
         if (queryEmbedding == null) {
-            log.error("RAG search query embedding empty: docKey={}, queryChars={}",
-                    normalizedDocKey, normalizedQuery.length());
+            log.error("RAG 检索问题向量为空: docKey={}, 原始问题长度={}, 检索查询长度={}",
+                    normalizedDocKey, normalizedQuery.length(), retrievalQuery.length());
             throw new BusinessException(500, "向量检索失败: 问题向量为空");
         }
         if (queryEmbedding.dimension() != embeddingDimension) {
-            log.error("RAG search query embedding dimension mismatch: expected={}, actual={}",
+            log.error("RAG 检索问题向量维度不一致: 期望维度={}, 实际维度={}",
                     embeddingDimension, queryEmbedding.dimension());
             throw new BusinessException(500, "向量检索失败: 查询向量维度与向量库不一致");
         }
-        log.info("RAG search query embedded: docKey={}, queryChars={}, dimensions={}, costMs={}",
-                normalizedDocKey, normalizedQuery.length(), queryEmbedding.dimension(),
-                (System.nanoTime() - embedStartNanos) / 1_000_000);
+        log.info("RAG 检索问题向量化完成: docKey={}, 原始问题长度={}, 检索查询长度={}, 向量维度={}, 耗时={}ms",
+                normalizedDocKey, normalizedQuery.length(), retrievalQuery.length(),
+                queryEmbedding.dimension(), (System.nanoTime() - embedStartNanos) / 1_000_000);
 
-        // 5. 调用向量库检索：maxResults / minScore / active_version 过滤一起传
+        // 6. 调用向量库检索：maxResults / minScore / active_version 过滤一起传
         EmbeddingSearchRequest searchRequest = EmbeddingSearchRequest.builder()
                 .queryEmbedding(queryEmbedding)
                 .maxResults(maxResults)
@@ -1751,12 +1767,12 @@ public class RagService {
             matches = searchResult == null || searchResult.matches() == null
                     ? List.of() : searchResult.matches();
         } catch (RuntimeException e) {
-            log.error("RAG vector search failed: docKey={}, activeDocs={}, maxResults={}, minScore={}",
+            log.error("RAG 向量检索失败: docKey={}, 活跃文档数={}, maxResults={}, minScore={}",
                     normalizedDocKey, activeVersionByDocKey.size(), maxResults, minScore, e);
             throw new BusinessException(500, "向量检索失败", e);
         }
 
-        // 6. 映射结果：过滤掉缺少 metadata 的异常向量，并二次校验版本仍在 ACTIVE 集合
+        // 7. 映射结果：过滤掉缺少 metadata 的异常向量，并二次校验版本仍在 ACTIVE 集合
         List<SearchHit> hits = new ArrayList<>(matches.size());
         for (EmbeddingMatch<TextSegment> match : matches) {
             TextSegment segment = match.embedded();
@@ -1767,13 +1783,13 @@ public class RagService {
             String hitDocKey = metadata == null ? null : metadata.getString("doc_key");
             Integer hitVersion = metadata == null ? null : metadata.getInteger("version");
             if (hitDocKey == null || hitVersion == null) {
-                log.warn("RAG search match ignored: missing metadata doc_key/version, embeddingId={}",
+                log.warn("RAG 检索结果忽略: 缺少 metadata 中的 doc_key/version, embeddingId={}",
                         match.embeddingId());
                 continue;
             }
             Integer expectedVersion = activeVersionByDocKey.get(hitDocKey);
             if (!Objects.equals(expectedVersion, hitVersion)) {
-                log.warn("RAG search match ignored: not active version, docKey={}, version={}, activeVersion={}",
+                log.warn("RAG 检索结果忽略: 不是当前 ACTIVE 版本, docKey={}, version={}, activeVersion={}",
                         hitDocKey, hitVersion, expectedVersion);
                 continue;
             }
@@ -1782,10 +1798,13 @@ public class RagService {
         }
 
         double topScore = hits.isEmpty() ? 0.0 : hits.get(0).score();
-        log.info("RAG search completed: docKey={}, activeDocs={}, maxResults={}, minScore={}, "
-                        + "hits={}, topScore={}, costMs={}",
+        log.info("RAG 检索完成: docKey={}, 活跃文档数={}, maxResults={}, minScore={}, "
+                        + "原始问题长度={}, 检索查询长度={}, 改写策略={}, 是否回退={}, "
+                        + "命中数={}, 最高分={}, 总耗时={}ms",
                 normalizedDocKey, activeVersionByDocKey.size(), maxResults, minScore,
-                hits.size(), topScore, (System.nanoTime() - startNanos) / 1_000_000);
+                normalizedQuery.length(), retrievalQuery.length(), rewriteResult.strategyLabel(),
+                rewriteResult.fallback(), hits.size(), topScore,
+                (System.nanoTime() - startNanos) / 1_000_000);
         return hits;
     }
 

@@ -117,10 +117,10 @@ public class LlmLoggingListener implements ChatModelListener {
 
         String messages = serializeMessages(request);
         // 日志形如：
-        // LLM request: provider=OPEN_AI, model=deepseek-v4.1-flash-1017, temperature=0.2, topP=null,
-        //   maxOutputTokens=null, stopSequences=null, messages=[{"role":"system",...},{"role":"user",...}]
-        log.info("LLM request: provider={}, model={}, temperature={}, topP={}, maxOutputTokens={}, "
-                        + "stopSequences={}, messages={}",
+        // 大模型请求: 供应商=OPEN_AI, 模型=deepseek-v4.1-flash-1017, 温度=0.2, topP=null,
+        //   最大输出token数=null, 停止序列=null, 消息=[{"role":"system",...},{"role":"user",...}]
+        log.info("大模型请求: 供应商={}, 模型={}, 温度={}, topP={}, 最大输出token数={}, "
+                        + "停止序列={}, 消息={}",
                 provider,
                 request == null ? null : request.modelName(),
                 request == null ? null : request.temperature(),
@@ -140,10 +140,10 @@ public class LlmLoggingListener implements ChatModelListener {
         TokenUsage usage = response == null ? null : response.tokenUsage();
 
         // 日志形如：
-        // LLM response: provider=OPEN_AI, model=deepseek-v4.1-flash-1017, responseModel=deepseek-v4.1-flash-1017,
-        //   finishReason=STOP, tokens(input=12, output=2, total=14), text=收到, thinking=null
-        log.info("LLM response: provider={}, model={}, responseModel={}, finishReason={}, "
-                        + "tokens(input={}, output={}, total={}), text={}, thinking={}",
+        // 大模型响应: 供应商=OPEN_AI, 请求模型=deepseek-v4.1-flash-1017, 响应模型=deepseek-v4.1-flash-1017,
+        //   结束原因=STOP, token用量(输入=12, 输出=2, 总计=14), 回复内容=收到, 思考内容=null
+        log.info("大模型响应: 供应商={}, 请求模型={}, 响应模型={}, 结束原因={}, "
+                        + "token用量(输入={}, 输出={}, 总计={}), 回复内容={}, 思考内容={}",
                 context.modelProvider(),
                 request == null ? null : request.modelName(),
                 response == null ? null : response.modelName(),
@@ -160,10 +160,10 @@ public class LlmLoggingListener implements ChatModelListener {
         ChatRequest request = context.chatRequest();
 
         // 日志形如：
-        // LLM call failed: provider=OPEN_AI, model=deepseek-v4.1-flash-1017,
-        //   error=HttpException: 429 Too Many Requests, messages=[...]
+        // 大模型调用失败: 供应商=OPEN_AI, 模型=deepseek-v4.1-flash-1017,
+        //   异常=HttpException: 429 Too Many Requests, 请求消息=[...]
         // 最后一个参数传 Throwable，SLF4J 会打印异常栈
-        log.warn("LLM call failed: provider={}, model={}, error={}: {}, messages={}",
+        log.warn("大模型调用失败: 供应商={}, 模型={}, 异常={}: {}, 请求消息={}",
                 context.modelProvider(),
                 request == null ? null : request.modelName(),
                 error == null ? null : error.getClass().getSimpleName(),
@@ -183,7 +183,7 @@ public class LlmLoggingListener implements ChatModelListener {
         try {
             return truncate(sanitize(ChatMessageSerializer.messagesToJson(request.messages())));
         } catch (RuntimeException e) {
-            log.warn("Failed to serialize chat messages for logging, fallback to toString", e);
+            log.warn("序列化聊天消息用于日志失败，降级为 toString 输出", e);
             return truncate(sanitize(request.messages().toString()));
         }
     }
