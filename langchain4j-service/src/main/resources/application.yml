@@ -10,6 +10,12 @@ spring:
     ansi:
       enabled: always
 
+  # 文件上传解析（PDF/DOC/DOCX/Markdown/TXT）大小限制；Spring MVC 默认仅 1MB，这里放宽到 20MB
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 25MB
+
   datasource:
     # 主数据源：MySQL，保留 MyBatis-Plus 和 chat_message
     mysql:
@@ -80,10 +86,27 @@ chat:
     table: rag_embedding
     embedding-dimension: ${EMBEDDING_DIMENSION}
     ingest:
+      # 切分策略：AUTO（Markdown 按结构切，其余按 token 递归切）/ TOKEN / MARKDOWN / CHAR（兼容旧字符切分）
+      chunk-strategy: AUTO
+      # TOKEN/MARKDOWN 单位为 token（jtokkit 估算）；CHAR 单位为字符
       chunk-size: 300
       chunk-overlap: 30
+      # token 切分使用的 tokenizer 模型（OpenAI/jtokkit 模型名）；参与内容指纹，切换会生成新版本
+      tokenizer-model: text-embedding-3-small
+      # 单篇文档正文最大字符数（JSON content 和文件解析后的文本共用）；超过返回 400，防止超大请求拖垮服务
+      max-content-chars: 200000
+      # 一次向量模型调用最多携带的切片数量（embedAll 批量化，减少逐段 HTTP 往返；不参与内容指纹）
+      embedding-batch-size: 10
       # 版本停在 INGESTING 超过该时长视为僵尸：定时任务置 FAILED 并清理向量；相同内容重试时复用该版本重跑
       stale-timeout: 30m
+    # 切片级向量缓存（rag_chunk_embedding_cache）：同一文本 + 模型 + 维度命中则复用，不调用向量模型
+    cache:
+      # 是否开启缓存；关闭后所有切片仍按 embedding-batch-size 批量调用模型
+      enabled: true
+      # 最近访问后超过该时长未再访问的缓存会被定时任务清理
+      ttl: 30d
+      # 每轮定时清理最多删除多少条，避免单次删除事务过大
+      cleanup-batch-size: 1000
     # 请求级幂等（HTTP 头 Idempotency-Key）
     idempotency:
       # SUCCEEDED 结果保留时长；过期后可被新请求覆盖并被定时任务清理

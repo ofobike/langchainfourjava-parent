@@ -25,6 +25,8 @@ public class RagIngestJobEntity {
     private String idempotencyKey;
     private String requestFingerprint;
     private String traceId;
+    /** 文档来源格式：TEXT/MARKDOWN/PDF/DOC/DOCX；旧任务为 AUTO，由入库阶段自动识别。 */
+    private String sourceFormat;
 
     private String status;
     private String phase;
@@ -120,6 +122,14 @@ public class RagIngestJobEntity {
 
     public void setTraceId(String traceId) {
         this.traceId = traceId;
+    }
+
+    public String getSourceFormat() {
+        return sourceFormat;
+    }
+
+    public void setSourceFormat(String sourceFormat) {
+        this.sourceFormat = sourceFormat;
     }
 
     public String getStatus() {

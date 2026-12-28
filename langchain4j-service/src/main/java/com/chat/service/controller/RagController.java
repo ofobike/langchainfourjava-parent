@@ -2,6 +2,7 @@ package com.chat.service.controller;
 
 import com.chat.common.api.Result;
 import com.chat.service.controller.dto.RagIngestRequest;
+import com.chat.service.service.RagFileParser;
 import com.chat.service.service.RagIngestJobService;
 import com.chat.service.service.RagService;
 import jakarta.validation.Valid;
@@ -9,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -19,6 +21,7 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 /**
  * RAG 文档管理 HTTP 入口。
@@ -27,6 +30,8 @@ import org.springframework.web.bind.annotation.RestController;
  * <ul>
  *   <li>{@code POST /api/rag/documents}：文档入库/更新（同步等待完成，适合小文档/兼容调用）</li>
  *   <li>{@code POST /api/rag/documents/async}：文档异步入库（长任务，立即返回 202 + jobId，Worker 后台执行）</li>
+ *   <li>{@code POST /api/rag/documents/upload}：multipart 文件上传并同步解析 PDF/DOC/DOCX/Markdown/TXT 入库</li>
+ *   <li>{@code POST /api/rag/documents/upload/async}：multipart 文件上传异步入库（202 + jobId，Worker 解析/入库）</li>
  *   <li>{@code GET /api/rag/ingest-jobs/{jobId}}：查询异步入库任务状态/进度/结果</li>
  *   <li>{@code GET /api/rag/documents}：分页查询文档列表（可按 docKey/title 关键字过滤）</li>
  *   <li>{@code DELETE /api/rag/documents/{docKey}}：删除文档及其所有版本、向量</li>
@@ -42,11 +47,14 @@ public class RagController {
 
     private final RagService ragService;
     private final RagIngestJobService ragIngestJobService;
+    private final RagFileParser ragFileParser;
 
     public RagController(RagService ragService,
-                         RagIngestJobService ragIngestJobService) {
+                         RagIngestJobService ragIngestJobService,
+                         RagFileParser ragFileParser) {
         this.ragService = ragService;
         this.ragIngestJobService = ragIngestJobService;
+        this.ragFileParser = ragFileParser;
     }
 
     /**
@@ -111,7 +119,8 @@ public class RagController {
 
         // Controller 只做 HTTP 协议适配：幂等判断、版本分配、切分、embedding、向量写入、激活、失败清理在 RagService 内
         RagService.IngestResult result = ragService.ingestText(
-                request.getDocKey(), request.getTitle(), request.getContent(), force, idempotencyKey);
+                request.getDocKey(), request.getTitle(), request.getContent(), force, idempotencyKey,
+                request.getSourceFormat());
 
         // 响应日志：与请求同一 traceId，便于串联整条入库链路；reused 表示是否复用已有版本未重新 embedding
         log.info("RAG ingest response: docKey={}, documentId={}, version={}, chunkCount={}, reused={}, idempotencyKey={}",
@@ -148,12 +157,97 @@ public class RagController {
         log.info("RAG async ingest request: docKey={}, title={}, contentChars={}, force={}, idempotencyKey={}",
                 request.getDocKey(), request.getTitle(), request.getContent().length(), force, idempotencyKey);
         RagIngestJobService.JobSubmitResponse accepted = ragIngestJobService.submit(
-                request.getDocKey(), request.getTitle(), request.getContent(), force, idempotencyKey);
+                request.getDocKey(), request.getTitle(), request.getContent(), force, idempotencyKey,
+                request.getSourceFormat());
         log.info("RAG async ingest accepted: jobId={}, docKey={}, status={}, idempotencyKey={}",
                 accepted.jobId(), accepted.docKey(), accepted.status(), idempotencyKey);
         return ResponseEntity.status(HttpStatus.ACCEPTED)
                 .header(HttpHeaders.LOCATION, accepted.statusUrl())
                 .body(new Result<>(Result.SUCCESS_CODE, "accepted", accepted));
+    }
+
+    /**
+     * 文件上传入库（同步）：multipart/form-data，服务端解析 PDF/Word/Markdown/TXT 后立即切分、向量化入库。
+     *
+     * <p>请求：{@code POST /api/rag/documents/upload}，{@code Content-Type: multipart/form-data}
+     * <ul>
+     *   <li>{@code file}（必填）：支持 .md/.markdown（Markdown 结构化切分）、.txt（token 切分）、
+     *       .pdf/.doc/.docx（Apache Tika 提取文本后按 token 切分）</li>
+     *   <li>{@code docKey}（必填）：逻辑文档唯一标识</li>
+     *   <li>{@code title}（可选）：未传时使用文件名去掉扩展名</li>
+     *   <li>{@code force}（Query，可选，默认 false）：强制生成新版本</li>
+     *   <li>{@code Idempotency-Key}（Header，可选）：请求级幂等键</li>
+     * </ul>
+     * <p>返回与 JSON 同步入库一致：{@code documentId/version/chunkCount/reused}。
+     * 文件解析/入库失败由 GlobalExceptionHandler 转成 code=400/500。
+     */
+    @PostMapping(value = "/documents/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Result<RagService.IngestResult> uploadDocument(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @RequestParam(defaultValue = "false") boolean force,
+            @RequestParam("docKey") String docKey,
+            @RequestParam(value = "title", required = false) String title,
+            @RequestParam("file") MultipartFile file) {
+        RagService.validateDocKey(docKey);
+        RagFileParser.PreparedFile prepared = ragFileParser.prepare(file);
+        String resolvedTitle = resolveUploadTitle(title, prepared);
+        log.info("RAG upload ingest request: docKey={}, title={}, fileName={}, sourceFormat={}, fileBytes={}, "
+                        + "force={}, idempotencyKey={}",
+                docKey, resolvedTitle, prepared.fileName(), prepared.sourceFormat(), prepared.bytes().length,
+                force, idempotencyKey);
+
+        String content = ragFileParser.extractText(
+                prepared.bytes(), prepared.fileName(), prepared.sourceFormat());
+        RagService.IngestResult result = ragService.ingestText(
+                docKey, resolvedTitle, content, force, idempotencyKey, prepared.sourceFormat());
+
+        log.info("RAG upload ingest response: docKey={}, fileName={}, sourceFormat={}, documentId={}, version={}, "
+                        + "chunkCount={}, reused={}, idempotencyKey={}",
+                docKey, prepared.fileName(), prepared.sourceFormat(), result.documentId(), result.version(),
+                result.chunkCount(), result.reused(), idempotencyKey);
+        return Result.ok(result);
+    }
+
+    /**
+     * 文件上传入库（异步长任务）：只做文件校验和落任务/文件表，立即返回 HTTP 202 + jobId；
+     * PDF/Word 解析、Markdown/token 切分、embedding 都在 Worker 中执行，前端轮询 /api/rag/ingest-jobs/{jobId}。
+     *
+     * <p>与同步上传参数相同，但请求体只读取原始字节（文件保存在 rag_ingest_job_file），
+     * 不占用 HTTP 请求线程做 Tika 解析；文件大小限制由 spring.servlet.multipart 控制。
+     */
+    @PostMapping(value = "/documents/upload/async", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<Result<RagIngestJobService.JobSubmitResponse>> uploadDocumentAsync(
+            @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+            @RequestParam(defaultValue = "false") boolean force,
+            @RequestParam("docKey") String docKey,
+            @RequestParam(value = "title", required = false) String title,
+            @RequestParam("file") MultipartFile file) {
+        RagService.validateDocKey(docKey);
+        RagFileParser.PreparedFile prepared = ragFileParser.prepare(file);
+        String resolvedTitle = resolveUploadTitle(title, prepared);
+        log.info("RAG async upload ingest request: docKey={}, title={}, fileName={}, sourceFormat={}, fileBytes={}, "
+                        + "force={}, idempotencyKey={}",
+                docKey, resolvedTitle, prepared.fileName(), prepared.sourceFormat(), prepared.bytes().length,
+                force, idempotencyKey);
+
+        RagIngestJobService.JobSubmitResponse accepted = ragIngestJobService.submitFile(
+                docKey, resolvedTitle, prepared.bytes(), prepared.fileName(), prepared.sourceFormat(),
+                force, idempotencyKey);
+        log.info("RAG async upload accepted: jobId={}, docKey={}, fileName={}, sourceFormat={}, status={}, "
+                        + "idempotencyKey={}",
+                accepted.jobId(), docKey, prepared.fileName(), prepared.sourceFormat(), accepted.status(),
+                idempotencyKey);
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .header(HttpHeaders.LOCATION, accepted.statusUrl())
+                .body(new Result<>(Result.SUCCESS_CODE, "accepted", accepted));
+    }
+
+    /** 上传时 title 为空则回退文件名（去扩展名）；统一校验长度等约束。 */
+    private String resolveUploadTitle(String title, RagFileParser.PreparedFile prepared) {
+        String resolvedTitle = title == null || title.isBlank()
+                ? ragFileParser.defaultTitle(prepared.fileName()) : title;
+        RagService.validateTitle(resolvedTitle);
+        return resolvedTitle;
     }
 
     /**

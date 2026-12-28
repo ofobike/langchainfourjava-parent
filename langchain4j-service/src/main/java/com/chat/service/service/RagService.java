@@ -1,19 +1,21 @@
 package com.chat.service.service;
 
 import com.chat.common.exception.BusinessException;
+import com.chat.dao.rag.entity.RagChunkEmbeddingCacheEntity;
 import com.chat.dao.rag.entity.RagDocumentEntity;
 import com.chat.dao.rag.entity.RagDocumentVersionEntity;
 import com.chat.dao.rag.entity.RagDocumentVersionStatus;
 import com.chat.dao.rag.entity.RagIngestIdempotencyEntity;
+import com.chat.dao.rag.mapper.RagChunkEmbeddingCacheMapper;
 import com.chat.dao.rag.mapper.RagDocumentMapper;
 import com.chat.dao.rag.mapper.RagDocumentVersionMapper;
 import com.chat.dao.rag.mapper.RagIngestIdempotencyMapper;
 import dev.langchain4j.data.document.Document;
-import dev.langchain4j.data.document.DocumentSplitter;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.model.embedding.EmbeddingModel;
+import dev.langchain4j.model.output.Response;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.filter.Filter;
 import org.slf4j.Logger;
@@ -24,14 +26,19 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -54,7 +61,8 @@ import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metad
  *       首次 PROCESSING → SUCCEEDED 缓存 documentId/version/chunkCount/reused；
  *       同 key 同请求指纹重复提交直接回放结果；不同请求指纹 409；处理中 409；租约过期可接管；失败置 FAILED 允许重试。</li>
  *   <li><b>内容级</b>：相同 docKey + content_hash + embedding_model + embedding_dimension + chunk_size + chunk_overlap
- *       视为同一内容：命中 ACTIVE 直接返回（reused=true，不重新 embedding，不改动数据）；
+ *       + chunk_strategy + tokenizer_model + source_format 视为同一内容：命中 ACTIVE 直接返回
+ *       （reused=true，不重新 embedding，不改动数据）；
  *       命中 READY 直接激活；命中 FAILED 或超时 INGESTING 复用同一 version 重跑（配合确定性 embeddingId 幂等覆盖）；
  *       相同内容但配置变化/内容变化/force=true 才新建版本。</li>
  *   <li><b>向量级</b>：embedding_id 由 docKey+version+chunkIndex 确定性生成（UUID.nameUUIDFromBytes），
@@ -75,6 +83,11 @@ import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metad
  *       切分器还会写入 "index"（生成列 chunk_index 来源）。</li>
  *   <li>embeddingDimension 必须等于 Flyway 占位符 EMBEDDING_DIMENSION 和 EmbeddingModel 输出维度。</li>
  * </ul>
+ *
+ * <p><b>切片级向量缓存</b>：入库切分后按每个切片实际文本的 SHA-256 + embedding 模型 + 维度查询
+ * {@code rag_chunk_embedding_cache}；命中直接复用缓存向量，未命中才调用向量模型，并把新向量写回缓存。
+ * 缓存只减少模型调用，正式版本的向量仍然完整写入 {@code rag_embedding}；
+ * 缓存查询/写入异常只记 WARN 并降级，不影响入库正确性。缓存开关由 {@code chat.rag.cache.enabled} 控制。
  */
 @Service
 public class RagService {
@@ -88,10 +101,14 @@ public class RagService {
     /** Idempotency-Key 允许格式：1~128 位字母数字及 _ . : -，防止日志注入/超长 key */
     private static final Pattern IDEMPOTENCY_KEY_PATTERN = Pattern.compile("[A-Za-z0-9_.:-]{1,128}");
 
+    /** 缓存批量查询/刷新单批 hash 数量上限，避免一次 IN 列表过长 */
+    private static final int CACHE_QUERY_BATCH_SIZE = 500;
+
     private final RagDocumentMapper ragDocumentMapper;
     private final RagDocumentVersionMapper ragDocumentVersionMapper;
     private final RagIngestIdempotencyMapper ragIngestIdempotencyMapper;
-    private final DocumentSplitter documentSplitter;
+    private final RagChunkEmbeddingCacheMapper ragChunkEmbeddingCacheMapper;
+    private final RagDocumentChunker ragDocumentChunker;
     private final EmbeddingModel embeddingModel;
     private final EmbeddingStore<TextSegment> embeddingStore;
     private final TransactionTemplate ragTransactionTemplate;
@@ -99,6 +116,10 @@ public class RagService {
     private final int embeddingDimension;
     private final int chunkSize;
     private final int chunkOverlap;
+    private final String tokenizerModel;
+    private final int embeddingBatchSize;
+    private final int maxContentChars;
+    private final boolean chunkEmbeddingCacheEnabled;
     private final Duration staleTimeout;
     private final Duration idempotencyTtl;
     private final Duration idempotencyLease;
@@ -106,14 +127,16 @@ public class RagService {
     public RagService(RagDocumentMapper ragDocumentMapper,
                       RagDocumentVersionMapper ragDocumentVersionMapper,
                       RagIngestIdempotencyMapper ragIngestIdempotencyMapper,
-                      DocumentSplitter documentSplitter,
+                      RagChunkEmbeddingCacheMapper ragChunkEmbeddingCacheMapper,
+                      RagDocumentChunker ragDocumentChunker,
                       EmbeddingModel embeddingModel,
                       @Qualifier("embeddingStore") EmbeddingStore<TextSegment> embeddingStore,
                       @Qualifier("ragTransactionManager") PlatformTransactionManager ragTransactionManager,
                       @Value("${langchain4j.open-ai.embedding-model.model-name}") String embeddingModelName,
                       @Value("${chat.rag.embedding-dimension}") int embeddingDimension,
-                      @Value("${chat.rag.ingest.chunk-size:300}") int chunkSize,
-                      @Value("${chat.rag.ingest.chunk-overlap:30}") int chunkOverlap,
+                      @Value("${chat.rag.ingest.embedding-batch-size:10}") int embeddingBatchSize,
+                      @Value("${chat.rag.ingest.max-content-chars:200000}") int maxContentChars,
+                      @Value("${chat.rag.cache.enabled:true}") boolean chunkEmbeddingCacheEnabled,
                       @Value("${chat.rag.ingest.stale-timeout:30m}") Duration staleTimeout,
                       @Value("${chat.rag.idempotency.ttl:24h}") Duration idempotencyTtl,
                       @Value("${chat.rag.idempotency.lease:10m}") Duration idempotencyLease) {
@@ -126,18 +149,29 @@ public class RagService {
         if (idempotencyLease == null || idempotencyLease.toMillis() <= 0) {
             throw new IllegalArgumentException("chat.rag.idempotency.lease must be positive");
         }
+        if (embeddingBatchSize <= 0) {
+            throw new IllegalArgumentException("chat.rag.ingest.embedding-batch-size must be positive");
+        }
+        if (maxContentChars <= 0) {
+            throw new IllegalArgumentException("chat.rag.ingest.max-content-chars must be positive");
+        }
         this.ragDocumentMapper = ragDocumentMapper;
         this.ragDocumentVersionMapper = ragDocumentVersionMapper;
         this.ragIngestIdempotencyMapper = ragIngestIdempotencyMapper;
-        this.documentSplitter = documentSplitter;
+        this.ragChunkEmbeddingCacheMapper = ragChunkEmbeddingCacheMapper;
+        this.ragDocumentChunker = ragDocumentChunker;
         this.embeddingModel = embeddingModel;
         this.embeddingStore = embeddingStore;
         // 绑定 RAG 数据源（PostgreSQL）的事务管理器；不要用 @Primary 的 MySQL 事务管理器
         this.ragTransactionTemplate = new TransactionTemplate(ragTransactionManager);
         this.embeddingModelName = embeddingModelName;
         this.embeddingDimension = embeddingDimension;
-        this.chunkSize = chunkSize;
-        this.chunkOverlap = chunkOverlap;
+        this.chunkSize = ragDocumentChunker.getChunkSize();
+        this.chunkOverlap = ragDocumentChunker.getChunkOverlap();
+        this.tokenizerModel = ragDocumentChunker.getTokenizerModel();
+        this.embeddingBatchSize = embeddingBatchSize;
+        this.maxContentChars = maxContentChars;
+        this.chunkEmbeddingCacheEnabled = chunkEmbeddingCacheEnabled;
         this.staleTimeout = staleTimeout;
         this.idempotencyTtl = idempotencyTtl;
         this.idempotencyLease = idempotencyLease;
@@ -156,7 +190,18 @@ public class RagService {
     public IngestResult ingestText(String docKey, String title, String content,
                                    boolean force, String idempotencyKey) {
         return ingestText(docKey, title, content, force, idempotencyKey,
-                false, IngestProgressListener.NOOP);
+                false, IngestProgressListener.NOOP, null);
+    }
+
+    /**
+     * 带来源格式的同步入库入口（文件上传同步接口使用）。
+     *
+     * @param sourceFormat 文档来源格式：AUTO/TEXT/MARKDOWN/PDF/DOC/DOCX；null/AUTO 时自动识别
+     */
+    public IngestResult ingestText(String docKey, String title, String content,
+                                   boolean force, String idempotencyKey, String sourceFormat) {
+        return ingestText(docKey, title, content, force, idempotencyKey,
+                false, IngestProgressListener.NOOP, sourceFormat);
     }
 
     /**
@@ -170,19 +215,34 @@ public class RagService {
                                    boolean force, String idempotencyKey,
                                    boolean takeoverIngesting,
                                    IngestProgressListener progressListener) {
+        return ingestText(docKey, title, content, force, idempotencyKey,
+                takeoverIngesting, progressListener, null);
+    }
+
+    /**
+     * 完整入库入口：补充来源格式，由 {@link RagDocumentChunker} 解析出实际切分策略并写入版本指纹。
+     */
+    public IngestResult ingestText(String docKey, String title, String content,
+                                   boolean force, String idempotencyKey,
+                                   boolean takeoverIngesting,
+                                   IngestProgressListener progressListener,
+                                   String sourceFormat) {
         IngestProgressListener listener = progressListener == null ? IngestProgressListener.NOOP : progressListener;
-        validateIngestArgs(docKey, title, content);
+        validateIngestArgs(docKey, title, content, maxContentChars);
         String normalizedKey = normalizeIdempotencyKey(idempotencyKey);
+        String resolvedSourceFormat = ragDocumentChunker.resolveSourceFormat(content, sourceFormat);
+        String chunkStrategy = ragDocumentChunker.resolveStrategy(resolvedSourceFormat);
         String contentHash = sha256Hex(content);
-        String contentFingerprint = contentFingerprint(contentHash);
+        String contentFingerprint = contentFingerprint(contentHash, chunkStrategy, resolvedSourceFormat);
         // 请求指纹 = 请求身份（不含服务端 embedding 配置）：同 key 但换了 docKey/title/content/force 视为冲突
         String requestFingerprint = normalizedKey == null ? null
                 : sha256Hex("idem|" + docKey + "|" + title + "|" + contentHash + "|force=" + force);
 
         log.info("RAG ingest start: docKey={}, title={}, contentChars={}, contentHash={}, contentFingerprint={}, "
-                        + "force={}, idempotencyKey={}, requestFingerprint={}",
+                        + "sourceFormat={}, chunkStrategy={}, tokenizerModel={}, force={}, idempotencyKey={}, "
+                        + "requestFingerprint={}",
                 docKey, title, content.length(), contentHash, contentFingerprint,
-                force, normalizedKey, requestFingerprint);
+                resolvedSourceFormat, chunkStrategy, tokenizerModel, force, normalizedKey, requestFingerprint);
 
         // 1. 请求级幂等：命中 SUCCEEDED 直接回放；冲突/处理中抛 409；首次/重试继续执行
         if (normalizedKey != null) {
@@ -199,7 +259,7 @@ public class RagService {
         IngestResult result;
         try {
             result = doIngest(docKey, title, content, contentHash, contentFingerprint, force,
-                    normalizedKey, takeoverIngesting, listener);
+                    normalizedKey, takeoverIngesting, listener, chunkStrategy, resolvedSourceFormat);
         } catch (RuntimeException e) {
             if (normalizedKey != null) {
                 failIdempotency(normalizedKey, e);
@@ -218,9 +278,10 @@ public class RagService {
      */
     private IngestResult doIngest(String docKey, String title, String content, String contentHash,
                                   String contentFingerprint, boolean force, String idempotencyKey,
-                                  boolean takeoverIngesting, IngestProgressListener progressListener) {
+                                  boolean takeoverIngesting, IngestProgressListener progressListener,
+                                  String chunkStrategy, String sourceFormat) {
         VersionPlan plan = reserveOrReuseVersion(docKey, title, contentHash, contentFingerprint,
-                force, idempotencyKey, takeoverIngesting);
+                force, idempotencyKey, takeoverIngesting, chunkStrategy, sourceFormat);
 
         switch (plan.action()) {
             case REUSE_ACTIVE -> {
@@ -267,7 +328,8 @@ public class RagService {
 
                     // 事务外：切分 + 逐段 embedding + 写 pgvector（metadata 带 doc_key/version/index）
                     progressListener.onPhase("SPLITTING");
-                    List<TextSegment> segments = splitIntoSegments(docKey, plan.version(), content);
+                    List<TextSegment> segments = splitIntoSegments(docKey, plan.version(), content,
+                            chunkStrategy, sourceFormat);
                     progressListener.onTotalChunks(segments.size());
                     progressListener.onPhase("EMBEDDING");
                     embedAndStore(docKey, plan.version(), segments, progressListener);
@@ -316,10 +378,10 @@ public class RagService {
      */
     private VersionPlan reserveOrReuseVersion(String docKey, String title, String contentHash,
                                              String contentFingerprint, boolean force, String idempotencyKey,
-                                             boolean takeoverIngesting) {
+                                             boolean takeoverIngesting, String chunkStrategy, String sourceFormat) {
         VersionPlan plan = ragTransactionTemplate.execute(status ->
                 planVersionInTransaction(docKey, title, contentHash, contentFingerprint, force,
-                        idempotencyKey, takeoverIngesting));
+                        idempotencyKey, takeoverIngesting, chunkStrategy, sourceFormat));
         if (plan == null) {
             throw new BusinessException(500, "分配文档版本失败");
         }
@@ -328,21 +390,25 @@ public class RagService {
 
     private VersionPlan planVersionInTransaction(String docKey, String title, String contentHash,
                                                  String contentFingerprint, boolean force, String idempotencyKey,
-                                                 boolean takeoverIngesting) {
+                                                 boolean takeoverIngesting, String chunkStrategy,
+                                                 String sourceFormat) {
         LocalDateTime now = LocalDateTime.now();
 
         // 1) 首次入库：原子插入文档行（已存在则返回 null），新文档不可能有历史版本
-        Long docId = ragDocumentMapper.insertIfAbsentReturnId(docKey, title);
+        Long docId = ragDocumentMapper.insertIfAbsentReturnId(docKey, title, sourceFormat);
         if (docId != null) {
-            log.info("RAG document created: docKey={}, documentId={}, title={}",
-                    docKey, docId, title);
-            RagDocumentVersionEntity version = buildVersionEntity(docId, 1, contentHash, title);
+            log.info("RAG document created: docKey={}, documentId={}, title={}, sourceType={}",
+                    docKey, docId, title, sourceFormat);
+            RagDocumentVersionEntity version = buildVersionEntity(docId, 1, contentHash, title,
+                    chunkStrategy, sourceFormat);
             ragDocumentVersionMapper.insert(version);
             log.info("RAG ingest reserved: docKey={}, documentId={}, versionId={}, version=1, reason=new document, "
-                            + "contentFingerprint={}, chunkSize={}, chunkOverlap={}, embeddingModel={}, "
-                            + "embeddingDimension={}, force={}, idempotencyKey={}",
+                            + "contentFingerprint={}, chunkSize={}, chunkOverlap={}, chunkStrategy={}, "
+                            + "tokenizerModel={}, sourceFormat={}, embeddingModel={}, embeddingDimension={}, "
+                            + "force={}, idempotencyKey={}",
                     docKey, docId, version.getId(), contentFingerprint,
-                    chunkSize, chunkOverlap, embeddingModelName, embeddingDimension, force, idempotencyKey);
+                    chunkSize, chunkOverlap, chunkStrategy, tokenizerModel, sourceFormat, embeddingModelName,
+                    embeddingDimension, force, idempotencyKey);
             return new VersionPlan(PlanAction.NEW_VERSION, docId, version.getId(), 1, 0, "new document");
         }
 
@@ -362,7 +428,8 @@ public class RagService {
         if (!force) {
             // 3) 内容级幂等：查找 content_hash 与向量化配置完全一致的版本（version 倒序）
             List<RagDocumentVersionEntity> matches = ragDocumentVersionMapper.selectByFingerprint(
-                    docId, contentHash, embeddingModelName, embeddingDimension, chunkSize, chunkOverlap);
+                    docId, contentHash, embeddingModelName, embeddingDimension, chunkSize, chunkOverlap,
+                    chunkStrategy, tokenizerModel, sourceFormat);
 
             RagDocumentVersionEntity activeMatch = null;
             RagDocumentVersionEntity readyMatch = null;
@@ -467,24 +534,28 @@ public class RagService {
             }
         }
 
-        // 内容变化/新建版本时同步文档展示标题并刷新 updated_at（纯幂等复用路径不会走到这里）
-        ragDocumentMapper.updateTitleAndTouch(docId, title);
-        if (!Objects.equals(oldTitle, title)) {
-            log.info("RAG document title updated: docKey={}, documentId={}, oldTitle={}, newTitle={}, "
-                            + "context=create-new-version, version={}",
-                    docKey, docId, oldTitle, title, nextVersion);
+        // 内容变化/新建版本时同步文档展示标题/来源类型并刷新 updated_at（纯幂等复用路径不会走到这里）
+        ragDocumentMapper.updateTitleSourceAndTouch(docId, title, sourceFormat);
+        if (!Objects.equals(oldTitle, title) || !Objects.equals(document.getSourceType(), sourceFormat)) {
+            log.info("RAG document metadata updated: docKey={}, documentId={}, oldTitle={}, newTitle={}, "
+                            + "oldSourceType={}, newSourceType={}, context=create-new-version, version={}",
+                    docKey, docId, oldTitle, title, document.getSourceType(), sourceFormat, nextVersion);
         }
-        RagDocumentVersionEntity version = buildVersionEntity(docId, nextVersion, contentHash, title);
+        RagDocumentVersionEntity version = buildVersionEntity(docId, nextVersion, contentHash, title,
+                chunkStrategy, sourceFormat);
         ragDocumentVersionMapper.insert(version);
         log.info("RAG ingest reserved: docKey={}, documentId={}, versionId={}, version={}, reason={}, "
-                        + "contentFingerprint={}, chunkSize={}, chunkOverlap={}, embeddingModel={}, "
-                        + "embeddingDimension={}, force={}, idempotencyKey={}",
+                        + "contentFingerprint={}, chunkSize={}, chunkOverlap={}, chunkStrategy={}, "
+                        + "tokenizerModel={}, sourceFormat={}, embeddingModel={}, embeddingDimension={}, "
+                        + "force={}, idempotencyKey={}",
                 docKey, docId, version.getId(), nextVersion, reason, contentFingerprint,
-                chunkSize, chunkOverlap, embeddingModelName, embeddingDimension, force, idempotencyKey);
+                chunkSize, chunkOverlap, chunkStrategy, tokenizerModel, sourceFormat, embeddingModelName,
+                embeddingDimension, force, idempotencyKey);
         return new VersionPlan(PlanAction.NEW_VERSION, docId, version.getId(), nextVersion, 0, reason);
     }
 
-    private RagDocumentVersionEntity buildVersionEntity(Long documentId, int version, String contentHash, String title) {
+    private RagDocumentVersionEntity buildVersionEntity(Long documentId, int version, String contentHash,
+                                                        String title, String chunkStrategy, String sourceFormat) {
         RagDocumentVersionEntity entity = new RagDocumentVersionEntity();
         entity.setDocumentId(documentId);
         entity.setVersion(version);
@@ -493,6 +564,9 @@ public class RagService {
         entity.setContentHash(contentHash);
         entity.setChunkSize(chunkSize);
         entity.setChunkOverlap(chunkOverlap);
+        entity.setChunkStrategy(chunkStrategy);
+        entity.setTokenizerModel(tokenizerModel);
+        entity.setSourceFormat(sourceFormat);
         entity.setEmbeddingModel(embeddingModelName);
         entity.setEmbeddingDimension(embeddingDimension);
         entity.setChunkCount(0);
@@ -830,50 +904,311 @@ public class RagService {
 
     // ==================== 切分 / 向量化 / 激活 / 失败清理 ====================
 
-    private List<TextSegment> splitIntoSegments(String docKey, int version, String content) {
+    private List<TextSegment> splitIntoSegments(String docKey, int version, String content,
+                                               String chunkStrategy, String sourceFormat) {
         // doc_key / version 写入 Document metadata，切分器复制到每个 TextSegment 并追加 "index"；
         // rag_embedding 的生成列 doc_key/version/chunk_index 都依赖这些 metadata key
         Metadata metadata = Metadata.from(Map.of(
                 "doc_key", docKey,
                 "version", version));
-        List<TextSegment> segments = documentSplitter.split(Document.from(content, metadata));
+        List<TextSegment> segments = ragDocumentChunker.split(
+                Document.from(content, metadata), chunkStrategy, sourceFormat);
         if (segments == null || segments.isEmpty()) {
             throw new BusinessException(500, "文档切分结果为空");
         }
+        log.info("RAG document chunked: docKey={}, version={}, sourceFormat={}, chunkStrategy={}, "
+                        + "tokenizerModel={}, chunkSize={}, chunkOverlap={}, chunkUnit={}, segments={}",
+                docKey, version, sourceFormat, chunkStrategy, tokenizerModel, chunkSize, chunkOverlap,
+                RagDocumentChunker.STRATEGY_CHAR.equals(chunkStrategy) ? "chars" : "tokens", segments.size());
         return segments;
     }
 
     /**
-     * 逐段 embedding 并写入 pgvector（向量级幂等）：
-     * <ul>
-     *   <li>embedding_id = UUID(docKey + ":" + version + ":" + chunkIndex) 确定性生成；</li>
-     *   <li>PgVector 的 INSERT ... ON CONFLICT (embedding_id) DO UPDATE 使同一版本重跑时覆盖旧向量而不是新增；</li>
-     *   <li>metadata 的 "index" 生成 chunk_index 列，V2 唯一索引 (doc_key, version, chunk_index) 兜底防重复。</li>
-     * </ul>
+     * 批量 embedding + 切片级内容缓存 + 写入 pgvector（向量级幂等）。
+     *
+     * <p>流程：
+     * <ol>
+     *   <li>按每个切片实际送去向量化的文本计算 SHA-256，相同 hash 的切片在文档内先归并；</li>
+     *   <li>用 (chunk_hash, embedding_model, embedding_dimension) 批量查 rag_chunk_embedding_cache：</li>
+     *   <li>命中缓存：直接复用缓存向量，不调用 embedding 模型；</li>
+     *   <li>未命中：只对未命中的唯一文本调用 embeddingModel.embedAll（按 embeddingBatchSize 分批），
+     *       每批成功后立即写缓存（后续批次失败/崩溃时已完成批次仍可复用），并按 hash 映射回所有相同文本切片；</li>
+     *   <li>所有切片向量完整后，按 docKey + version + chunkIndex 生成确定性 embedding_id，一次性批量写入
+     *       rag_embedding（PgVector ON CONFLICT DO UPDATE 保证重试不重复）。</li>
+     * </ol>
+     *
+     * <p>注意：缓存只减少模型调用，不跳过正式向量表写入；缓存查询/写入/刷新异常均降级为 WARN，
+     * 不影响入库正确性。缓存关闭（chat.rag.cache.enabled=false）时所有切片仍按批调用模型。
      */
     private void embedAndStore(String docKey, int version, List<TextSegment> segments,
                                IngestProgressListener progressListener) {
-        List<String> embeddingIds = new ArrayList<>(segments.size());
-        List<Embedding> embeddings = new ArrayList<>(segments.size());
+        int totalChunks = segments.size();
 
-        for (int i = 0; i < segments.size(); i++) {
-            TextSegment segment = segments.get(i);
-            int chunkIndex = resolveChunkIndex(segment, i);
-            Embedding embedding = embeddingModel.embed(segment).content();
-            String embeddingId = deterministicEmbeddingId(docKey, version, chunkIndex);
-            embeddingIds.add(embeddingId);
-            embeddings.add(embedding);
-            log.debug("RAG vector prepared: docKey={}, version={}, chunkIndex={}, embeddingId={}, textChars={}",
-                    docKey, version, chunkIndex, embeddingId, segment.text() == null ? 0 : segment.text().length());
-            progressListener.onChunkProcessed(i + 1, segments.size());
+        // 1) 切片文本 hash：必须和实际传给 embedding 的文本完全一致（不做 trim/大小写等改变语义的清洗）
+        Map<String, List<Integer>> indexesByHash = new LinkedHashMap<>();
+        for (int i = 0; i < totalChunks; i++) {
+            String text = segments.get(i).text();
+            String chunkHash = sha256Hex(text == null ? "" : text);
+            indexesByHash.computeIfAbsent(chunkHash, key -> new ArrayList<>(1)).add(i);
         }
 
+        // 2) 查缓存：只记录命中的 hash，等会统一映射回对应切片下标
+        Map<String, Embedding> embeddingsByHash = new HashMap<>();
+        List<String> cacheHitHashes = new ArrayList<>();
+        if (chunkEmbeddingCacheEnabled) {
+            Map<String, Embedding> cached = loadCachedEmbeddings(indexesByHash.keySet(), docKey, version);
+            for (String hash : indexesByHash.keySet()) {
+                Embedding cachedEmbedding = cached.get(hash);
+                if (cachedEmbedding != null) {
+                    embeddingsByHash.put(hash, cachedEmbedding);
+                    cacheHitHashes.add(hash);
+                }
+            }
+        }
+
+        List<Embedding> embeddings = new ArrayList<>(Collections.<Embedding>nCopies(totalChunks, null));
+        int processedChunks = 0;
+        for (String hitHash : cacheHitHashes) {
+            Embedding hitEmbedding = embeddingsByHash.get(hitHash);
+            for (int index : indexesByHash.get(hitHash)) {
+                embeddings.set(index, hitEmbedding);
+            }
+            processedChunks += indexesByHash.get(hitHash).size();
+        }
+        int cacheHitChunks = processedChunks;
+        int cacheMissChunks = totalChunks - cacheHitChunks;
+
+        // 3) 未命中切片按 hash 去重：同一文档出现相同文本只调用一次模型，结果再映射回所有切片下标
+        Map<String, TextSegment> missSegmentsByHash = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Integer>> entry : indexesByHash.entrySet()) {
+            if (!embeddingsByHash.containsKey(entry.getKey())) {
+                missSegmentsByHash.put(entry.getKey(), segments.get(entry.getValue().get(0)));
+            }
+        }
+        int uniqueMissChunks = missSegmentsByHash.size();
+        int totalBatches = (uniqueMissChunks + embeddingBatchSize - 1) / embeddingBatchSize;
+        long embedStartNanos = System.nanoTime();
+        log.info("RAG vector embedding start: docKey={}, version={}, totalChunks={}, cacheEnabled={}, "
+                        + "cacheHitChunks={}, cacheMissChunks={}, uniqueMissChunks={}, batchSize={}, totalBatches={}",
+                docKey, version, totalChunks, chunkEmbeddingCacheEnabled, cacheHitChunks, cacheMissChunks,
+                uniqueMissChunks, embeddingBatchSize, totalBatches);
+
+        if (cacheHitChunks > 0) {
+            // 缓存命中切片视为已处理，进度直接推进；同时刷新 last_accessed_at 防止热点缓存被 TTL 清理
+            progressListener.onChunkProcessed(cacheHitChunks, totalChunks);
+            log.info("RAG chunk embedding cache hit: docKey={}, version={}, totalChunks={}, cacheHitChunks={}, "
+                            + "cacheMissChunks={}, cacheHitPercent={}, action=reuse cached vectors",
+                    docKey, version, totalChunks, cacheHitChunks, cacheMissChunks,
+                    percent(cacheHitChunks, totalChunks));
+            touchCacheHashes(cacheHitHashes, docKey, version);
+        }
+
+        if (uniqueMissChunks > 0) {
+            List<Map.Entry<String, TextSegment>> missEntries = new ArrayList<>(missSegmentsByHash.entrySet());
+            int batchIndex = 0;
+            for (int start = 0; start < uniqueMissChunks; start += embeddingBatchSize) {
+                int end = Math.min(start + embeddingBatchSize, uniqueMissChunks);
+                List<Map.Entry<String, TextSegment>> batchEntries = missEntries.subList(start, end);
+                List<TextSegment> batchSegments = new ArrayList<>(batchEntries.size());
+                for (Map.Entry<String, TextSegment> entry : batchEntries) {
+                    batchSegments.add(entry.getValue());
+                }
+
+                long batchStartNanos = System.nanoTime();
+                Response<List<Embedding>> response = embeddingModel.embedAll(batchSegments);
+                List<Embedding> batchEmbeddings = response == null ? null : response.content();
+                if (batchEmbeddings == null) {
+                    throw new BusinessException(500,
+                            "Embedding 批量调用返回为空: batch=" + (batchIndex + 1) + "/" + totalBatches);
+                }
+                if (batchEmbeddings.size() != batchSegments.size()) {
+                    throw new BusinessException(500,
+                            "Embedding 批量调用返回数量不匹配: expected=" + batchSegments.size()
+                                    + ", actual=" + batchEmbeddings.size());
+                }
+
+                List<RagChunkEmbeddingCacheEntity> newCacheEntries = new ArrayList<>();
+                for (int j = 0; j < batchSegments.size(); j++) {
+                    String hash = batchEntries.get(j).getKey();
+                    Embedding embedding = batchEmbeddings.get(j);
+                    if (embedding == null) {
+                        throw new BusinessException(500, "Embedding 批量调用返回空向量: chunkHash=" + hash);
+                    }
+                    if (embedding.vector() == null || embedding.dimension() != embeddingDimension) {
+                        throw new BusinessException(500,
+                                "Embedding 维度不匹配: expected=" + embeddingDimension
+                                        + ", actual=" + (embedding.vector() == null ? null : embedding.dimension()));
+                    }
+                    embeddingsByHash.put(hash, embedding);
+                    List<Integer> indexes = indexesByHash.get(hash);
+                    for (int index : indexes) {
+                        embeddings.set(index, embedding);
+                    }
+                    processedChunks += indexes.size();
+                    if (chunkEmbeddingCacheEnabled) {
+                        newCacheEntries.add(buildCacheEntity(hash, embedding));
+                    }
+                }
+                progressListener.onChunkProcessed(processedChunks, totalChunks);
+                // 每批成功后立即写缓存：若后续批次失败/进程崩溃，已完成批次的向量下次重试可直接命中
+                if (chunkEmbeddingCacheEnabled && !newCacheEntries.isEmpty()) {
+                    upsertCacheEntries(newCacheEntries, docKey, version);
+                }
+                long batchCostMs = (System.nanoTime() - batchStartNanos) / 1_000_000L;
+                log.info("RAG embedding batch completed: docKey={}, version={}, batchIndex={}, batchStart={}, "
+                                + "batchSize={}, totalChunks={}, uniqueMissChunks={}, totalBatches={}, costMs={}",
+                        docKey, version, batchIndex + 1, start, batchSegments.size(), totalChunks,
+                        uniqueMissChunks, totalBatches, batchCostMs);
+                batchIndex++;
+            }
+        } else if (chunkEmbeddingCacheEnabled) {
+            log.info("RAG chunk embedding cache fully hit: docKey={}, version={}, totalChunks={}, "
+                    + "action=skip embedding model", docKey, version, totalChunks);
+        }
+
+        long embedCostMs = (System.nanoTime() - embedStartNanos) / 1_000_000L;
+        log.info("RAG vector embedding completed: docKey={}, version={}, totalChunks={}, cacheHitChunks={}, "
+                        + "cacheMissChunks={}, uniqueMissChunks={}, totalBatches={}, costMs={}",
+                docKey, version, totalChunks, cacheHitChunks, cacheMissChunks, uniqueMissChunks,
+                totalBatches, embedCostMs);
+
         progressListener.onPhase("WRITING_VECTORS");
+        List<String> embeddingIds = new ArrayList<>(totalChunks);
+        List<Embedding> orderedEmbeddings = new ArrayList<>(totalChunks);
+        for (int i = 0; i < totalChunks; i++) {
+            Embedding embedding = embeddings.get(i);
+            if (embedding == null) {
+                throw new BusinessException(500, "Embedding 结果缺失: chunkIndex=" + i);
+            }
+            int chunkIndex = resolveChunkIndex(segments.get(i), i);
+            String embeddingId = deterministicEmbeddingId(docKey, version, chunkIndex);
+            embeddingIds.add(embeddingId);
+            orderedEmbeddings.add(embedding);
+            log.debug("RAG vector prepared: docKey={}, version={}, chunkIndex={}, embeddingId={}, textChars={}",
+                    docKey, version, chunkIndex, embeddingId,
+                    segments.get(i).text() == null ? 0 : segments.get(i).text().length());
+        }
         // PgVector 的 addAll(ids, embeddings, segments) 使用 INSERT ... ON CONFLICT (embedding_id) DO UPDATE，
         // 相同 deterministic embeddingId 重跑时覆盖旧向量而不是新增；一次批量写入减少连接/往返开销
-        embeddingStore.addAll(embeddingIds, embeddings, segments);
+        embeddingStore.addAll(embeddingIds, orderedEmbeddings, segments);
         log.debug("RAG vectors batch upserted: docKey={}, version={}, chunkCount={}",
-                docKey, version, segments.size());
+                docKey, version, totalChunks);
+    }
+
+    /**
+     * 批量查询缓存：按 chunk_hash + 模型 + 维度精确匹配，返回 chunkHash -> Embedding。
+     * 查询/解码异常一律降级为“未命中”（返回已成功解析的部分或空 map），不能阻塞入库；
+     * 缓存行向量长度不合法时忽略该行并记录 WARN，后续该 hash 重新计算后会覆盖修正。
+     */
+    private Map<String, Embedding> loadCachedEmbeddings(Collection<String> chunkHashes,
+                                                        String docKey, int version) {
+        Map<String, Embedding> result = new HashMap<>();
+        if (chunkHashes == null || chunkHashes.isEmpty()) {
+            return result;
+        }
+        List<String> hashList = new ArrayList<>(chunkHashes);
+        for (int start = 0; start < hashList.size(); start += CACHE_QUERY_BATCH_SIZE) {
+            int end = Math.min(start + CACHE_QUERY_BATCH_SIZE, hashList.size());
+            List<String> batch = hashList.subList(start, end);
+            try {
+                List<RagChunkEmbeddingCacheEntity> rows = ragChunkEmbeddingCacheMapper.selectByChunkHashes(
+                        batch, embeddingModelName, embeddingDimension);
+                if (rows == null || rows.isEmpty()) {
+                    continue;
+                }
+                for (RagChunkEmbeddingCacheEntity row : rows) {
+                    if (row == null || row.getChunkHash() == null) {
+                        continue;
+                    }
+                    float[] vector = decodeVector(row.getEmbedding(), embeddingDimension);
+                    if (vector == null) {
+                        log.warn("RAG chunk cache entry invalid, ignored: docKey={}, version={}, chunkHash={}, "
+                                        + "expectedBytes={}, actualBytes={}",
+                                docKey, version, row.getChunkHash(), embeddingDimension * Float.BYTES,
+                                row.getEmbedding() == null ? 0 : row.getEmbedding().length);
+                        continue;
+                    }
+                    result.put(row.getChunkHash(), Embedding.from(vector));
+                }
+            } catch (RuntimeException e) {
+                // 缓存查询失败按未命中处理：继续调用向量模型，保证入库可用
+                log.warn("RAG chunk cache lookup failed, fallback to embedding model: docKey={}, version={}, "
+                                + "queryBatchSize={}, reason={}",
+                        docKey, version, batch.size(), e.getMessage(), e);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 批量刷新命中缓存的 last_accessed_at；失败只记 WARN，不影响入库结果。
+     */
+    private void touchCacheHashes(List<String> chunkHashes, String docKey, int version) {
+        if (!chunkEmbeddingCacheEnabled || chunkHashes == null || chunkHashes.isEmpty()) {
+            return;
+        }
+        for (int start = 0; start < chunkHashes.size(); start += CACHE_QUERY_BATCH_SIZE) {
+            int end = Math.min(start + CACHE_QUERY_BATCH_SIZE, chunkHashes.size());
+            List<String> batch = chunkHashes.subList(start, end);
+            try {
+                ragChunkEmbeddingCacheMapper.touchByChunkHashes(batch, embeddingModelName, embeddingDimension);
+            } catch (RuntimeException e) {
+                log.warn("RAG chunk cache touch failed (ignored): docKey={}, version={}, batchSize={}, reason={}",
+                        docKey, version, batch.size(), e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * 批量写入新计算的向量到缓存表；失败只记 WARN（当前入库仍使用刚拿到的向量继续写入 rag_embedding）。
+     */
+    private void upsertCacheEntries(List<RagChunkEmbeddingCacheEntity> entries, String docKey, int version) {
+        try {
+            int affected = ragChunkEmbeddingCacheMapper.batchUpsert(entries);
+            log.debug("RAG chunk embedding cache upserted: docKey={}, version={}, entries={}, affected={}",
+                    docKey, version, entries.size(), affected);
+        } catch (RuntimeException e) {
+            log.warn("RAG chunk cache write failed (ignored): docKey={}, version={}, entries={}, reason={}",
+                    docKey, version, entries.size(), e.getMessage(), e);
+        }
+    }
+
+    /** 构造缓存行：只保存文本 hash/模型/维度/向量二进制，不保存正文原文 */
+    private RagChunkEmbeddingCacheEntity buildCacheEntity(String chunkHash, Embedding embedding) {
+        RagChunkEmbeddingCacheEntity entity = new RagChunkEmbeddingCacheEntity();
+        entity.setChunkHash(chunkHash);
+        entity.setEmbeddingModel(embeddingModelName);
+        entity.setEmbeddingDimension(embeddingDimension);
+        entity.setEmbedding(encodeVector(embedding.vector()));
+        return entity;
+    }
+
+    /** 向量编码：float32 little-endian 二进制；1024 维固定 4096 字节，比 JSON 体积更小且精度无损 */
+    private static byte[] encodeVector(float[] vector) {
+        ByteBuffer buffer = ByteBuffer.allocate(vector.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (float value : vector) {
+            buffer.putFloat(value);
+        }
+        return buffer.array();
+    }
+
+    /**
+     * 向量解码：bytea 长度必须正好等于维度 * 4 字节，否则视为缓存损坏返回 null（按未命中处理）。
+     */
+    private static float[] decodeVector(byte[] bytes, int dimension) {
+        if (bytes == null || bytes.length != dimension * Float.BYTES) {
+            return null;
+        }
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        float[] vector = new float[dimension];
+        for (int i = 0; i < dimension; i++) {
+            vector[i] = buffer.getFloat();
+        }
+        return vector;
+    }
+
+    private static int percent(int part, int total) {
+        return total <= 0 ? 0 : (int) Math.round(part * 100.0 / total);
     }
 
     /** 从 segment metadata 的 "index" 解析 chunk 序号（与数据库生成列 chunk_index 一致），缺失时用循环下标兜底 */
@@ -983,40 +1318,66 @@ public class RagService {
         return trimmed;
     }
 
-    /** 内容指纹：正文 hash + 影响向量结果的配置（模型/维度/切分参数），标题不参与（标题变化不重嵌入） */
-    private String contentFingerprint(String contentHash) {
+    /**
+     * 内容指纹：正文 hash + 影响向量结果的全部配置（embedding 模型/维度、切分大小/重叠、
+     * 切分策略 CHAR/TOKEN/MARKDOWN、tokenizer 模型、来源格式），标题不参与（标题变化不重嵌入）。
+     * 任何一项变化都会产生新版本，避免不同切分方式产生的切片/向量混用。
+     */
+    private String contentFingerprint(String contentHash, String chunkStrategy, String sourceFormat) {
         return sha256Hex("content=" + contentHash
                 + "|embeddingModel=" + embeddingModelName
                 + "|embeddingDimension=" + embeddingDimension
                 + "|chunkSize=" + chunkSize
-                + "|chunkOverlap=" + chunkOverlap);
+                + "|chunkOverlap=" + chunkOverlap
+                + "|chunkStrategy=" + chunkStrategy
+                + "|tokenizerModel=" + tokenizerModel
+                + "|sourceFormat=" + sourceFormat);
     }
 
-    private static void validateDocKey(String docKey) {
+    public static void validateDocKey(String docKey) {
         if (docKey == null || docKey.isBlank() || docKey.length() > 128) {
             throw new BusinessException(400, "docKey 不能为空且长度不能超过 128");
         }
     }
 
-    static void validateIngestArgs(String docKey, String title, String content) {
-        validateDocKey(docKey);
+    public static void validateTitle(String title) {
         if (title == null || title.isBlank() || title.length() > 255) {
             throw new BusinessException(400, "title 不能为空且长度不能超过 255");
         }
+    }
+
+    /**
+     * 统一正文校验：同步 JSON、异步 JSON 提交、文件解析后的文本以及 Worker 最终入库都走这里。
+     * 长度按 Java 字符数计算（UTF-16 单元），限制在配置 chat.rag.ingest.max-content-chars。
+     */
+    static void validateIngestArgs(String docKey, String title, String content, int maxContentChars) {
+        validateDocKey(docKey);
+        validateTitle(title);
         if (content == null || content.isBlank()) {
             throw new BusinessException(400, "content 不能为空");
+        }
+        if (content.length() > maxContentChars) {
+            log.warn("RAG content too large: contentChars={}, maxContentChars={}",
+                    content.length(), maxContentChars);
+            throw new BusinessException(400,
+                    "文档正文超过最大长度限制: " + maxContentChars + " 字符（当前 " + content.length() + " 字符）");
+        }
+    }
+
+    /** 计算字节序列的 SHA-256 十六进制小写摘要（64 位）；上传文件指纹使用原始字节。 */
+    static String sha256Hex(byte[] bytes) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(bytes);
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm not available", e);
         }
     }
 
     /** 计算 UTF-8 文本的 SHA-256 十六进制小写摘要（64 位） */
     static String sha256Hex(String content) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(content.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(hash);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 algorithm not available", e);
-        }
+        return sha256Hex(content.getBytes(StandardCharsets.UTF_8));
     }
 
     static String truncate(String message, int maxLength) {

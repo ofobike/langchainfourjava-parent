@@ -2,6 +2,8 @@ package com.chat.service.service;
 
 import com.chat.common.exception.BusinessException;
 import com.chat.dao.rag.entity.RagIngestJobEntity;
+import com.chat.dao.rag.entity.RagIngestJobFileEntity;
+import com.chat.dao.rag.mapper.RagIngestJobFileMapper;
 import com.chat.dao.rag.mapper.RagIngestJobMapper;
 import com.chat.service.trace.TraceContext;
 import jakarta.annotation.PreDestroy;
@@ -50,6 +52,8 @@ public class RagIngestJobWorker {
     private static final Logger log = LoggerFactory.getLogger(RagIngestJobWorker.class);
 
     private final RagIngestJobMapper ragIngestJobMapper;
+    private final RagIngestJobFileMapper ragIngestJobFileMapper;
+    private final RagFileParser ragFileParser;
     private final RagService ragService;
     private final ThreadPoolTaskExecutor ragIngestExecutor;
     private final TransactionTemplate ragTransactionTemplate;
@@ -62,6 +66,8 @@ public class RagIngestJobWorker {
     private final ScheduledExecutorService heartbeatScheduler;
 
     public RagIngestJobWorker(RagIngestJobMapper ragIngestJobMapper,
+                              RagIngestJobFileMapper ragIngestJobFileMapper,
+                              RagFileParser ragFileParser,
                               RagService ragService,
                               @Qualifier("ragIngestExecutor") ThreadPoolTaskExecutor ragIngestExecutor,
                               @Qualifier("ragTransactionManager") PlatformTransactionManager ragTransactionManager,
@@ -87,6 +93,8 @@ public class RagIngestJobWorker {
             throw new IllegalArgumentException("chat.rag.job.retention must be positive");
         }
         this.ragIngestJobMapper = ragIngestJobMapper;
+        this.ragIngestJobFileMapper = ragIngestJobFileMapper;
+        this.ragFileParser = ragFileParser;
         this.ragService = ragService;
         this.ragIngestExecutor = ragIngestExecutor;
         this.ragTransactionTemplate = new TransactionTemplate(ragTransactionManager);
@@ -194,20 +202,43 @@ public class RagIngestJobWorker {
      */
     private void process(RagIngestJobEntity job) {
         TraceContext.runWithTraceId(job.getTraceId(), () -> {
-            log.info("RAG job started: jobId={}, docKey={}, attempt={}, maxAttempts={}, force={}, workerId={}",
+            log.info("RAG job started: jobId={}, docKey={}, attempt={}, maxAttempts={}, force={}, sourceFormat={}, "
+                            + "workerId={}",
                     job.getId(), job.getDocKey(), job.getAttempt(), job.getMaxAttempts(),
-                    Boolean.TRUE.equals(job.getForce()), workerId);
+                    Boolean.TRUE.equals(job.getForce()), job.getSourceFormat(), workerId);
             ScheduledFuture<?> heartbeat = startHeartbeat(job);
             try {
                 boolean takeoverIngesting = job.getAttempt() != null && job.getAttempt() > 1;
+                JobProgressListener progressListener = new JobProgressListener(job);
+
+                // 文件任务：原始字节在 rag_ingest_job_file，Worker 先解析成文本再进入通用入库流程
+                RagIngestJobFileEntity jobFile = null;
+                String content = job.getContent();
+                if (content == null || content.isBlank()) {
+                    jobFile = ragIngestJobFileMapper.selectById(job.getId());
+                    if (jobFile == null || jobFile.getContent() == null || jobFile.getContent().length == 0) {
+                        throw new BusinessException(400, "入库任务正文/文件内容为空: jobId=" + job.getId());
+                    }
+                    progressListener.onPhase(RagIngestJobService.PHASE_PARSING);
+                    long parseStartNanos = System.nanoTime();
+                    log.info("RAG job file parsing start: jobId={}, fileName={}, sourceFormat={}, fileBytes={}",
+                            job.getId(), jobFile.getFileName(), job.getSourceFormat(), jobFile.getContent().length);
+                    content = ragFileParser.extractText(
+                            jobFile.getContent(), jobFile.getFileName(), job.getSourceFormat());
+                    log.info("RAG job file parsed: jobId={}, fileName={}, sourceFormat={}, textChars={}, costMs={}",
+                            job.getId(), jobFile.getFileName(), job.getSourceFormat(), content.length(),
+                            (System.nanoTime() - parseStartNanos) / 1_000_000L);
+                }
+
                 RagService.IngestResult result = ragService.ingestText(
                         job.getDocKey(),
                         job.getTitle(),
-                        job.getContent(),
+                        content,
                         Boolean.TRUE.equals(job.getForce()),
                         null,
                         takeoverIngesting,
-                        new JobProgressListener(job));
+                        progressListener,
+                        job.getSourceFormat());
                 // 先停心跳再标记成功，避免心跳和 markSucceeded 竞争打出“lease lost”误告警
                 heartbeat.cancel(false);
                 heartbeat = null;
@@ -215,6 +246,9 @@ public class RagIngestJobWorker {
                         job.getId(), workerId, result.documentId(), result.version(),
                         result.chunkCount(), result.reused());
                 if (updated == 1) {
+                    if (jobFile != null) {
+                        cleanupJobFile(job.getId(), jobFile.getFileName());
+                    }
                     log.info("RAG job succeeded: jobId={}, docKey={}, documentId={}, version={}, chunkCount={}, "
                                     + "reused={}, attempt={}, workerId={}",
                             job.getId(), job.getDocKey(), result.documentId(), result.version(),
@@ -232,6 +266,21 @@ public class RagIngestJobWorker {
                 }
             }
         });
+    }
+
+    /**
+     * 文件任务成功后删除原始文件字节，避免大文件在任务表留到 retention 过期；
+     * 删除失败只记 WARN，任务保留期清理时外键 ON DELETE CASCADE 仍会兜底删除。
+     */
+    private void cleanupJobFile(Long jobId, String fileName) {
+        try {
+            int deleted = ragIngestJobFileMapper.deleteByJobId(jobId);
+            log.info("RAG job file cleaned: jobId={}, fileName={}, deleted={}",
+                    jobId, fileName, deleted);
+        } catch (RuntimeException e) {
+            log.warn("RAG job file cleanup failed (ignored, cascade cleanup will handle): jobId={}, "
+                    + "fileName={}, reason={}", jobId, fileName, e.getMessage(), e);
+        }
     }
 
     /**

@@ -22,11 +22,13 @@ public interface RagDocumentMapper extends BaseMapper<RagDocumentEntity> {
      */
     @Select("""
             INSERT INTO rag_document (doc_key, title, source_type)
-            VALUES (#{docKey}, #{title}, 'TEXT')
+            VALUES (#{docKey}, #{title}, #{sourceType})
             ON CONFLICT (doc_key) DO NOTHING
             RETURNING id
             """)
-    Long insertIfAbsentReturnId(@Param("docKey") String docKey, @Param("title") String title);
+    Long insertIfAbsentReturnId(@Param("docKey") String docKey,
+                                @Param("title") String title,
+                                @Param("sourceType") String sourceType);
 
     /**
      * 对 doc_key 对应文档行加 FOR UPDATE 行锁，用于串行化同一文档的并发入库/删除/版本分配。
@@ -46,6 +48,21 @@ public interface RagDocumentMapper extends BaseMapper<RagDocumentEntity> {
             WHERE id = #{id}
             """)
     int updateTitleAndTouch(@Param("id") Long id, @Param("title") String title);
+
+    /**
+     * 新建版本时同步更新文档标题和来源类型（TEXT/MARKDOWN/PDF/DOC/DOCX）。
+     * 标题未变但来源格式变化时也需要更新 source_type，保证列表接口展示的来源准确。
+     */
+    @Update("""
+            UPDATE rag_document
+            SET title = #{title},
+                source_type = #{sourceType},
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = #{id}
+            """)
+    int updateTitleSourceAndTouch(@Param("id") Long id,
+                                  @Param("title") String title,
+                                  @Param("sourceType") String sourceType);
 
     @Update("""
             UPDATE rag_document

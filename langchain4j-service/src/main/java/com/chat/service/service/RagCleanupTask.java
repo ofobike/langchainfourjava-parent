@@ -3,6 +3,7 @@ package com.chat.service.service;
 import com.chat.dao.rag.entity.RagDocumentEntity;
 import com.chat.dao.rag.entity.RagDocumentVersionEntity;
 import com.chat.dao.rag.entity.RagDocumentVersionStatus;
+import com.chat.dao.rag.mapper.RagChunkEmbeddingCacheMapper;
 import com.chat.dao.rag.mapper.RagDocumentMapper;
 import com.chat.dao.rag.mapper.RagDocumentVersionMapper;
 import com.chat.dao.rag.mapper.RagIngestIdempotencyMapper;
@@ -25,12 +26,14 @@ import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metad
 /**
  * RAG 幂等/失败恢复定时清理任务（@EnableScheduling 在 ChatServiceApplication 开启）。
  *
- * <p>每轮做两件事：
+ * <p>每轮做三件事：
  * <ol>
  *   <li>扫描超时仍为 INGESTING 的僵尸版本（updated_at 早于 now - staleTimeout）：
  *       先清理该版本残留向量（失败则保留 INGESTING 让下一轮重试），再置 FAILED；
  *       之后客户端用相同内容重试时会命中「失败版本复用」逻辑，复用同一 version 重跑。</li>
  *   <li>删除过期的 Idempotency-Key 记录（expires_at < now），防止幂等表无限增长。</li>
+ *   <li>清理长期未访问的切片级向量缓存（rag_chunk_embedding_cache.last_accessed_at < now - cacheTtl），
+ *       每轮最多删 cleanup-batch-size 条，避免一次删除过大事务；命中缓存时会刷新 last_accessed_at。</li>
  * </ol>
  *
  * <p>日志内容：每条僵尸版本处理结果（含 vectorCleanupOk）、每轮汇总（仅当有动作时打 INFO，否则 DEBUG）；
@@ -45,24 +48,39 @@ public class RagCleanupTask {
     private final RagDocumentVersionMapper ragDocumentVersionMapper;
     private final RagIngestIdempotencyMapper ragIngestIdempotencyMapper;
     private final RagIngestJobMapper ragIngestJobMapper;
+    private final RagChunkEmbeddingCacheMapper ragChunkEmbeddingCacheMapper;
     private final EmbeddingStore<TextSegment> embeddingStore;
     private final Duration staleTimeout;
+    private final Duration cacheTtl;
+    private final int cacheCleanupBatchSize;
 
     public RagCleanupTask(RagDocumentMapper ragDocumentMapper,
                           RagDocumentVersionMapper ragDocumentVersionMapper,
                           RagIngestIdempotencyMapper ragIngestIdempotencyMapper,
                           RagIngestJobMapper ragIngestJobMapper,
+                          RagChunkEmbeddingCacheMapper ragChunkEmbeddingCacheMapper,
                           @Qualifier("embeddingStore") EmbeddingStore<TextSegment> embeddingStore,
-                          @Value("${chat.rag.ingest.stale-timeout:30m}") Duration staleTimeout) {
+                          @Value("${chat.rag.ingest.stale-timeout:30m}") Duration staleTimeout,
+                          @Value("${chat.rag.cache.ttl:30d}") Duration cacheTtl,
+                          @Value("${chat.rag.cache.cleanup-batch-size:1000}") int cacheCleanupBatchSize) {
         if (staleTimeout == null || staleTimeout.toMillis() <= 0) {
             throw new IllegalArgumentException("chat.rag.ingest.stale-timeout must be positive");
+        }
+        if (cacheTtl == null || cacheTtl.toMillis() <= 0) {
+            throw new IllegalArgumentException("chat.rag.cache.ttl must be positive");
+        }
+        if (cacheCleanupBatchSize <= 0) {
+            throw new IllegalArgumentException("chat.rag.cache.cleanup-batch-size must be positive");
         }
         this.ragDocumentMapper = ragDocumentMapper;
         this.ragDocumentVersionMapper = ragDocumentVersionMapper;
         this.ragIngestIdempotencyMapper = ragIngestIdempotencyMapper;
         this.ragIngestJobMapper = ragIngestJobMapper;
+        this.ragChunkEmbeddingCacheMapper = ragChunkEmbeddingCacheMapper;
         this.embeddingStore = embeddingStore;
         this.staleTimeout = staleTimeout;
+        this.cacheTtl = cacheTtl;
+        this.cacheCleanupBatchSize = cacheCleanupBatchSize;
     }
 
     /**
@@ -76,6 +94,7 @@ public class RagCleanupTask {
         int markedFailed = 0;
         int vectorCleanupFailed = 0;
         int expiredIdempotencyDeleted = 0;
+        int expiredChunkCacheDeleted = 0;
 
         try {
             // 1. 超时仍为 INGESTING 的僵尸版本
@@ -133,11 +152,21 @@ public class RagCleanupTask {
                 log.info("RAG expired idempotency records deleted: count={}", expiredIdempotencyDeleted);
             }
 
+            // 3. 清理长期未访问的切片级向量缓存（每轮最多删一批）
+            LocalDateTime cacheCutoff = LocalDateTime.now().minus(cacheTtl);
+            expiredChunkCacheDeleted = ragChunkEmbeddingCacheMapper.deleteOlderThan(
+                    cacheCutoff, cacheCleanupBatchSize);
+            if (expiredChunkCacheDeleted > 0) {
+                log.info("RAG expired chunk embedding cache deleted: count={}, ttl={}, cutoff={}, batchLimit={}",
+                        expiredChunkCacheDeleted, cacheTtl, cacheCutoff, cacheCleanupBatchSize);
+            }
+
             long costMs = System.currentTimeMillis() - startMs;
-            if (staleScanned > 0 || expiredIdempotencyDeleted > 0) {
+            if (staleScanned > 0 || expiredIdempotencyDeleted > 0 || expiredChunkCacheDeleted > 0) {
                 log.info("RAG cleanup run finished: staleScanned={}, markedFailed={}, vectorCleanupFailed={}, "
-                                + "expiredIdempotencyDeleted={}, costMs={}",
-                        staleScanned, markedFailed, vectorCleanupFailed, expiredIdempotencyDeleted, costMs);
+                                + "expiredIdempotencyDeleted={}, expiredChunkCacheDeleted={}, costMs={}",
+                        staleScanned, markedFailed, vectorCleanupFailed, expiredIdempotencyDeleted,
+                        expiredChunkCacheDeleted, costMs);
             } else {
                 log.debug("RAG cleanup run: nothing to clean, costMs={}", costMs);
             }

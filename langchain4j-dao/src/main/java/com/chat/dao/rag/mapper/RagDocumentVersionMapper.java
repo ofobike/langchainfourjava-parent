@@ -89,8 +89,11 @@ public interface RagDocumentVersionMapper extends BaseMapper<RagDocumentVersionE
     List<RagDocumentVersionEntity> selectActiveByDocumentIds(@Param("documentIds") Collection<Long> documentIds);
 
     /**
-     * 内容级幂等核心查询：同一文档下内容 hash 与向量化配置完全一致的版本（含所有状态），
+     * 内容级幂等核心查询：同一文档下内容 hash 与向量化/切分配置完全一致的版本（含所有状态），
      * 按版本号倒序返回，由 RagService 根据状态决定：复用 ACTIVE / 激活 READY / 重试 FAILED 或超时 INGESTING。
+     *
+     * <p>切分策略（CHAR/TOKEN/MARKDOWN）、tokenizer 模型和来源格式也参与指纹比较，
+     * 避免同一份文本因为切分方式不同却误复用旧版本向量。
      */
     @Select("""
             SELECT * FROM rag_document_version
@@ -100,6 +103,9 @@ public interface RagDocumentVersionMapper extends BaseMapper<RagDocumentVersionE
               AND embedding_dimension = #{embeddingDimension}
               AND chunk_size = #{chunkSize}
               AND chunk_overlap = #{chunkOverlap}
+              AND chunk_strategy = #{chunkStrategy}
+              AND tokenizer_model = #{tokenizerModel}
+              AND source_format = #{sourceFormat}
             ORDER BY version DESC
             """)
     List<RagDocumentVersionEntity> selectByFingerprint(@Param("documentId") Long documentId,
@@ -107,7 +113,10 @@ public interface RagDocumentVersionMapper extends BaseMapper<RagDocumentVersionE
                                                       @Param("embeddingModel") String embeddingModel,
                                                       @Param("embeddingDimension") int embeddingDimension,
                                                       @Param("chunkSize") int chunkSize,
-                                                      @Param("chunkOverlap") int chunkOverlap);
+                                                      @Param("chunkOverlap") int chunkOverlap,
+                                                      @Param("chunkStrategy") String chunkStrategy,
+                                                      @Param("tokenizerModel") String tokenizerModel,
+                                                      @Param("sourceFormat") String sourceFormat);
 
     /**
      * 按 (document_id, version) 查版本行，用于日志原因判断（如内容未变但 embedding 配置变了）。

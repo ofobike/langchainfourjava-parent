@@ -1,7 +1,5 @@
 package com.chat.service.config;
 
-import dev.langchain4j.data.document.DocumentSplitter;
-import dev.langchain4j.data.document.splitter.DocumentSplitters;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.pgvector.DefaultMetadataStorageConfig;
@@ -53,23 +51,6 @@ public class RagConfig {
                 .skipCreateVectorExtension(true)
                 .metadataStorageConfig(ragMetadataStorageConfig)
                 .build();
-    }
-
-    /**
-     * 文档切分器，供 RagService 入库时使用；参数与 rag_document_version.chunk_size / chunk_overlap 一致。
-     */
-    @Bean
-    public DocumentSplitter documentSplitter(
-            @Value("${chat.rag.ingest.chunk-size:300}") int chunkSize,
-            @Value("${chat.rag.ingest.chunk-overlap:30}") int chunkOverlap) {
-        if (chunkSize <= 0) {
-            throw new IllegalArgumentException("chat.rag.ingest.chunk-size must be positive");
-        }
-        if (chunkOverlap < 0 || chunkOverlap >= chunkSize) {
-            throw new IllegalArgumentException(
-                    "chat.rag.ingest.chunk-overlap must be >= 0 and < chunk-size");
-        }
-        return DocumentSplitters.recursive(chunkSize, chunkOverlap);
     }
 
     /**

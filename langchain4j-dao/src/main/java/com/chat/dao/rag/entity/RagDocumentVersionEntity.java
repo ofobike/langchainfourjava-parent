@@ -22,6 +22,12 @@ public class RagDocumentVersionEntity {
     private String contentHash;
     private Integer chunkSize;
     private Integer chunkOverlap;
+    /** 切分策略：CHAR（字符递归）/ TOKEN（token 递归）/ MARKDOWN（Markdown 结构化）。 */
+    private String chunkStrategy;
+    /** token 切分使用的 tokenizer 模型名（如 text-embedding-3-small），CHAR 切分时仅记录不参与计算。 */
+    private String tokenizerModel;
+    /** 文档来源格式：TEXT/MARKDOWN/PDF/DOC/DOCX，AUTO 时会在入库前解析为确定的格式。 */
+    private String sourceFormat;
     private String embeddingModel;
     private Integer embeddingDimension;
     private Integer chunkCount;
@@ -92,6 +98,30 @@ public class RagDocumentVersionEntity {
 
     public void setChunkOverlap(Integer chunkOverlap) {
         this.chunkOverlap = chunkOverlap;
+    }
+
+    public String getChunkStrategy() {
+        return chunkStrategy;
+    }
+
+    public void setChunkStrategy(String chunkStrategy) {
+        this.chunkStrategy = chunkStrategy;
+    }
+
+    public String getTokenizerModel() {
+        return tokenizerModel;
+    }
+
+    public void setTokenizerModel(String tokenizerModel) {
+        this.tokenizerModel = tokenizerModel;
+    }
+
+    public String getSourceFormat() {
+        return sourceFormat;
+    }
+
+    public void setSourceFormat(String sourceFormat) {
+        this.sourceFormat = sourceFormat;
     }
 
     public String getEmbeddingModel() {

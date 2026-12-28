@@ -2,6 +2,8 @@ package com.chat.service.service;
 
 import com.chat.common.exception.BusinessException;
 import com.chat.dao.rag.entity.RagIngestJobEntity;
+import com.chat.dao.rag.entity.RagIngestJobFileEntity;
+import com.chat.dao.rag.mapper.RagIngestJobFileMapper;
 import com.chat.dao.rag.mapper.RagIngestJobMapper;
 import com.chat.service.trace.TraceContext;
 import org.slf4j.Logger;
@@ -45,6 +47,7 @@ public class RagIngestJobService {
     public static final String STATUS_CANCELED = "CANCELED";
 
     public static final String PHASE_QUEUED = "QUEUED";
+    public static final String PHASE_PARSING = "PARSING";
     public static final String PHASE_RETRYING = "RETRYING";
     public static final String PHASE_DONE = "DONE";
     public static final String PHASE_FAILED = "FAILED";
@@ -52,18 +55,30 @@ public class RagIngestJobService {
     public static final String ERROR_CODE_INGEST_FAILED = "INGEST_FAILED";
 
     private final RagIngestJobMapper ragIngestJobMapper;
+    private final RagIngestJobFileMapper ragIngestJobFileMapper;
+    private final RagDocumentChunker ragDocumentChunker;
     private final TransactionTemplate ragTransactionTemplate;
     private final int maxAttempts;
+    private final int maxContentChars;
 
     public RagIngestJobService(RagIngestJobMapper ragIngestJobMapper,
+                               RagIngestJobFileMapper ragIngestJobFileMapper,
+                               RagDocumentChunker ragDocumentChunker,
                                @Qualifier("ragTransactionManager") PlatformTransactionManager ragTransactionManager,
-                               @Value("${chat.rag.job.max-attempts:3}") int maxAttempts) {
+                               @Value("${chat.rag.job.max-attempts:3}") int maxAttempts,
+                               @Value("${chat.rag.ingest.max-content-chars:200000}") int maxContentChars) {
         if (maxAttempts < 1 || maxAttempts > 20) {
             throw new IllegalArgumentException("chat.rag.job.max-attempts must be between 1 and 20");
         }
+        if (maxContentChars <= 0) {
+            throw new IllegalArgumentException("chat.rag.ingest.max-content-chars must be positive");
+        }
         this.ragIngestJobMapper = ragIngestJobMapper;
+        this.ragIngestJobFileMapper = ragIngestJobFileMapper;
+        this.ragDocumentChunker = ragDocumentChunker;
         this.ragTransactionTemplate = new TransactionTemplate(ragTransactionManager);
         this.maxAttempts = maxAttempts;
+        this.maxContentChars = maxContentChars;
     }
 
     /**
@@ -77,21 +92,77 @@ public class RagIngestJobService {
      */
     public JobSubmitResponse submit(String docKey, String title, String content,
                                     boolean force, String idempotencyKey) {
-        RagService.validateIngestArgs(docKey, title, content);
+        return submit(docKey, title, content, force, idempotencyKey, null);
+    }
+
+    /**
+     * 文本异步入库：解析来源格式并保存到任务表，Worker 执行时按该格式选择 token/Markdown 切分策略。
+     */
+    public JobSubmitResponse submit(String docKey, String title, String content,
+                                    boolean force, String idempotencyKey, String sourceFormat) {
+        // 在落任务表前校验正文长度：超大 JSON 正文直接 400，不创建任务也不写库
+        RagService.validateIngestArgs(docKey, title, content, maxContentChars);
+        String resolvedSourceFormat = ragDocumentChunker.resolveSourceFormat(content, sourceFormat);
         String normalizedKey = RagService.normalizeIdempotencyKey(idempotencyKey);
         String contentHash = RagService.sha256Hex(content);
+        // 请求指纹保持历史公式（job|docKey|title|contentHash|force），保证已有 Idempotency-Key 可继续回放/重试
         String requestFingerprint = normalizedKey == null ? null
                 : RagService.sha256Hex("job|" + docKey + "|" + title + "|" + contentHash + "|force=" + force);
         String traceId = TraceContext.currentTraceId();
 
-        log.info("RAG job submit start: docKey={}, title={}, contentChars={}, contentHash={}, force={}, "
-                        + "idempotencyKey={}, requestFingerprint={}, traceId={}",
-                docKey, title, content.length(), contentHash, force, normalizedKey, requestFingerprint, traceId);
+        log.info("RAG job submit start: docKey={}, title={}, contentChars={}, contentHash={}, sourceFormat={}, "
+                        + "force={}, idempotencyKey={}, requestFingerprint={}, traceId={}",
+                docKey, title, content.length(), contentHash, resolvedSourceFormat, force,
+                normalizedKey, requestFingerprint, traceId);
 
+        return submitInternal(docKey, title, content, contentHash, resolvedSourceFormat, force,
+                normalizedKey, requestFingerprint, traceId, null, null);
+    }
+
+    /**
+     * 文件异步入库：提交阶段只校验文件元信息并把原始字节写入 rag_ingest_job_file，
+     * 解析（PDF/Word）和切分/embedding 都由 Worker 执行，接口保持快速返回 202。
+     *
+     * @param fileBytes    原始文件字节
+     * @param fileName     规范化后的文件名
+     * @param sourceFormat 由扩展名识别出的格式：PDF/DOC/DOCX/MARKDOWN/TEXT
+     */
+    public JobSubmitResponse submitFile(String docKey, String title, byte[] fileBytes, String fileName,
+                                        String sourceFormat, boolean force, String idempotencyKey) {
+        RagService.validateDocKey(docKey);
+        RagService.validateTitle(title);
+        if (fileBytes == null || fileBytes.length == 0) {
+            throw new BusinessException(400, "上传文件内容为空");
+        }
+        if (fileName == null || fileName.isBlank() || fileName.length() > 255) {
+            throw new BusinessException(400, "文件名不能为空且长度不能超过 255");
+        }
+        String resolvedSourceFormat = ragDocumentChunker.resolveSourceFormat("", sourceFormat);
+        String normalizedKey = RagService.normalizeIdempotencyKey(idempotencyKey);
+        String fileHash = RagService.sha256Hex(fileBytes);
+        String requestFingerprint = normalizedKey == null ? null
+                : RagService.sha256Hex("jobFile|" + docKey + "|" + title + "|" + fileHash
+                + "|fileName=" + fileName + "|sourceFormat=" + resolvedSourceFormat + "|force=" + force);
+        String traceId = TraceContext.currentTraceId();
+
+        log.info("RAG file job submit start: docKey={}, title={}, fileName={}, fileBytes={}, fileHash={}, "
+                        + "sourceFormat={}, force={}, idempotencyKey={}, requestFingerprint={}, traceId={}",
+                docKey, title, fileName, fileBytes.length, fileHash, resolvedSourceFormat, force,
+                normalizedKey, requestFingerprint, traceId);
+
+        // 文件任务的 content 设为空串（列 NOT NULL）；Worker 通过 rag_ingest_job_file 读取并解析原始文件
+        return submitInternal(docKey, title, "", fileHash, resolvedSourceFormat, force,
+                normalizedKey, requestFingerprint, traceId, fileBytes, fileName);
+    }
+
+    private JobSubmitResponse submitInternal(String docKey, String title, String content,
+                                             String contentHash, String sourceFormat, boolean force,
+                                             String normalizedKey, String requestFingerprint,
+                                             String traceId, byte[] fileBytes, String fileName) {
         try {
             JobSubmitResponse response = ragTransactionTemplate.execute(status ->
-                    submitInTransaction(docKey, title, content, contentHash, force,
-                            normalizedKey, requestFingerprint, traceId));
+                    submitInTransaction(docKey, title, content, contentHash, sourceFormat, force,
+                            normalizedKey, requestFingerprint, traceId, fileBytes, fileName));
             if (response == null) {
                 throw new BusinessException(500, "提交入库任务失败");
             }
@@ -124,9 +195,9 @@ public class RagIngestJobService {
     }
 
     private JobSubmitResponse submitInTransaction(String docKey, String title, String content,
-                                                  String contentHash, boolean force,
+                                                  String contentHash, String sourceFormat, boolean force,
                                                   String normalizedKey, String requestFingerprint,
-                                                  String traceId) {
+                                                  String traceId, byte[] fileBytes, String fileName) {
         // 1) 请求级幂等：同 Idempotency-Key 已存在时回放/冲突/失败重试
         if (normalizedKey != null) {
             RagIngestJobEntity existing = ragIngestJobMapper.selectByIdempotencyKeyForUpdate(normalizedKey);
@@ -144,12 +215,13 @@ public class RagIngestJobService {
             throw new BusinessException(409, "该文档已有入库任务处理中，jobId=" + active.getId());
         }
 
-        // 3) 新建 PENDING 任务（content 存任务表，Worker 异步执行；正文不写日志）
+        // 3) 新建 PENDING 任务；文件任务另存原始字节到 rag_ingest_job_file，保持任务表轻量
         RagIngestJobEntity job = new RagIngestJobEntity();
         job.setDocKey(docKey);
         job.setTitle(title);
-        job.setContent(content);
+        job.setContent(content == null ? "" : content);
         job.setContentHash(contentHash);
+        job.setSourceFormat(sourceFormat);
         job.setForce(force);
         job.setIdempotencyKey(normalizedKey);
         job.setRequestFingerprint(requestFingerprint);
@@ -167,9 +239,23 @@ public class RagIngestJobService {
         if (job.getId() == null) {
             throw new IllegalStateException("rag_ingest_job insert did not return id");
         }
-        log.info("RAG job submitted: jobId={}, docKey={}, title={}, contentChars={}, force={}, "
-                        + "maxAttempts={}, idempotencyKey={}, traceId={}",
-                job.getId(), docKey, title, content.length(), force, maxAttempts, normalizedKey, traceId);
+        if (fileBytes != null) {
+            RagIngestJobFileEntity file = new RagIngestJobFileEntity();
+            file.setJobId(job.getId());
+            file.setFileName(fileName);
+            file.setContent(fileBytes);
+            file.setCreatedAt(now);
+            ragIngestJobFileMapper.insert(file);
+            log.info("RAG job submitted: jobId={}, docKey={}, title={}, fileName={}, fileBytes={}, "
+                            + "sourceFormat={}, force={}, maxAttempts={}, idempotencyKey={}, traceId={}",
+                    job.getId(), docKey, title, fileName, fileBytes.length, sourceFormat, force,
+                    maxAttempts, normalizedKey, traceId);
+        } else {
+            log.info("RAG job submitted: jobId={}, docKey={}, title={}, contentChars={}, sourceFormat={}, "
+                            + "force={}, maxAttempts={}, idempotencyKey={}, traceId={}",
+                    job.getId(), docKey, title, content.length(), sourceFormat, force,
+                    maxAttempts, normalizedKey, traceId);
+        }
         // 回读数据库行，返回与 DB 一致的 created_at（timestamp(3) 毫秒精度）
         RagIngestJobEntity saved = ragIngestJobMapper.selectById(job.getId());
         return toSubmitResponse(saved == null ? job : saved);
