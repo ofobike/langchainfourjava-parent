@@ -3,6 +3,7 @@ package com.chat.service.trace;
 import org.slf4j.MDC;
 
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.regex.Pattern;
 
 /**
@@ -66,6 +67,27 @@ public final class TraceContext {
         MDC.put(MDC_KEY, traceId);
         try {
             task.run();
+        } finally {
+            if (previous == null) {
+                MDC.remove(MDC_KEY);
+            } else {
+                MDC.put(MDC_KEY, previous);
+            }
+        }
+    }
+
+    /**
+     * 带 traceId 执行有返回值的任务（如并发 embedding 批次），执行完恢复线程原有 MDC，
+     * 异常/Error 也会正确清理 MDC，保证批次线程日志仍带同一个 traceId。
+     */
+    public static <T> T callWithTraceId(String traceId, Callable<T> task) throws Exception {
+        if (traceId == null || traceId.isBlank()) {
+            return task.call();
+        }
+        String previous = MDC.get(MDC_KEY);
+        MDC.put(MDC_KEY, traceId);
+        try {
+            return task.call();
         } finally {
             if (previous == null) {
                 MDC.remove(MDC_KEY);

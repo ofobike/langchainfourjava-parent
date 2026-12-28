@@ -1,0 +1,253 @@
+{
+  "info": {
+    "_postman_id": "7e0f1a2b-4b4e-4c31-9b6f-ragsearch01",
+    "name": "RAG 向量检索",
+    "description": "POST /api/rag/search 向量检索接口测试。导入后修改集合变量 baseUrl / docKey / query 即可。",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "1. 检索指定文档",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });",
+              "const json = pm.response.json();",
+              "pm.test('业务 code = 0', function () { pm.expect(json.code).to.eql(0); });",
+              "pm.test('data 是数组', function () { pm.expect(Array.isArray(json.data)).to.be.true; });",
+              "pm.test('命中片段字段完整', function () {",
+              "    (json.data || []).forEach(function (hit, index) {",
+              "        pm.expect(hit, 'data[' + index + '] 应存在').to.be.an('object');",
+              "        pm.expect(hit.docKey, 'data[' + index + '].docKey').to.be.a('string');",
+              "        pm.expect(hit.version, 'data[' + index + '].version').to.be.a('number');",
+              "        pm.expect(hit.text, 'data[' + index + '].text').to.be.a('string');",
+              "        pm.expect(hit.score, 'data[' + index + '].score').to.be.at.least(0.5);",
+              "    });",
+              "});",
+              "if (json.data && json.data.length > 0) {",
+              "    pm.test('按指定 docKey 过滤', function () {",
+              "        json.data.forEach(function (hit) { pm.expect(hit.docKey).to.eql(pm.collectionVariables.get('docKey')); });",
+              "    });",
+              "}"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"maxResults\": 5,\n  \"minScore\": 0.5,\n  \"docKey\": \"{{docKey}}\"\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/rag/search",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "rag", "search"]
+        }
+      }
+    },
+    {
+      "name": "2. 检索全部 ACTIVE 文档",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });",
+              "const json = pm.response.json();",
+              "pm.test('业务 code = 0', function () { pm.expect(json.code).to.eql(0); });",
+              "pm.test('data 是数组', function () { pm.expect(Array.isArray(json.data)).to.be.true; });",
+              "pm.test('score 在 0~1 范围内', function () {",
+              "    (json.data || []).forEach(function (hit) {",
+              "        pm.expect(hit.score).to.be.within(0, 1);",
+              "    });",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"maxResults\": 5,\n  \"minScore\": 0.5\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/rag/search",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "rag", "search"]
+        }
+      }
+    },
+    {
+      "name": "3. 参数校验：maxResults=0",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200（业务错误也返回 HTTP 200）', function () { pm.response.to.have.status(200); });",
+              "const json = pm.response.json();",
+              "pm.test('业务 code = 400', function () { pm.expect(json.code).to.eql(400); });",
+              "pm.test('提示 maxResults', function () { pm.expect(json.message).to.include('maxResults'); });"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"maxResults\": 0,\n  \"minScore\": 0.5\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/rag/search",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "rag", "search"]
+        }
+      }
+    },
+    {
+      "name": "4. 参数校验：空 query",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });",
+              "const json = pm.response.json();",
+              "pm.test('业务 code = 400', function () { pm.expect(json.code).to.eql(400); });",
+              "pm.test('提示 query 不能为空', function () { pm.expect(json.message).to.include('query'); });"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"query\": \"   \",\n  \"maxResults\": 5,\n  \"minScore\": 0.5\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/rag/search",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "rag", "search"]
+        }
+      }
+    },
+    {
+      "name": "5. 参数校验：minScore=1.5",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });",
+              "const json = pm.response.json();",
+              "pm.test('业务 code = 400', function () { pm.expect(json.code).to.eql(400); });",
+              "pm.test('提示 minScore', function () { pm.expect(json.message).to.include('minScore'); });"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"maxResults\": 5,\n  \"minScore\": 1.5\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/rag/search",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "rag", "search"]
+        }
+      }
+    },
+    {
+      "name": "6. 不存在的 docKey 返回空数组",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', function () { pm.response.to.have.status(200); });",
+              "const json = pm.response.json();",
+              "pm.test('业务 code = 0', function () { pm.expect(json.code).to.eql(0); });",
+              "pm.test('data 是空数组', function () { pm.expect(json.data).to.eql([]); });"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"query\": \"{{query}}\",\n  \"maxResults\": 3,\n  \"minScore\": 0.5,\n  \"docKey\": \"not-exist-doc-review\"\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/rag/search",
+          "host": ["{{baseUrl}}"],
+          "path": ["api", "rag", "search"]
+        }
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:18080"
+    },
+    {
+      "key": "docKey",
+      "value": "faq-leave"
+    },
+    {
+      "key": "query",
+      "value": "年假怎么计算"
+    }
+  ]
+}

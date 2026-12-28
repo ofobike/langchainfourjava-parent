@@ -14,6 +14,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import javax.sql.DataSource;
 import java.util.List;
+import java.util.concurrent.ThreadPoolExecutor;
 
 /**
  * RAG 基础设施装配：PostgreSQL(pgvector) 向量库读写与文档切分器。
@@ -51,6 +52,30 @@ public class RagConfig {
                 .skipCreateVectorExtension(true)
                 .metadataStorageConfig(ragMetadataStorageConfig)
                 .build();
+    }
+
+    /**
+     * Embedding 批次并发线程池：同一文档的多个 embedding 批次并发执行，多个入库任务共享该并发上限，
+     * 防止单篇文档占满资源或请求供应商过猛；队列满时 CallerRunsPolicy 反压到调用线程（不会丢批）。
+     */
+    @Bean("embeddingBatchExecutor")
+    public ThreadPoolTaskExecutor embeddingBatchExecutor(
+            @Value("${chat.rag.ingest.embedding-max-concurrency:4}") int maxConcurrency) {
+        if (maxConcurrency < 1 || maxConcurrency > 16) {
+            throw new IllegalArgumentException(
+                    "chat.rag.ingest.embedding-max-concurrency must be between 1 and 16");
+        }
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(maxConcurrency);
+        executor.setMaxPoolSize(maxConcurrency);
+        // 有界队列 + CallerRunsPolicy：队列满时调用线程自己执行任务，形成反压，不抛拒绝异常
+        executor.setQueueCapacity(64);
+        executor.setThreadNamePrefix("embedding-batch-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(30);
+        executor.initialize();
+        return executor;
     }
 
     /**

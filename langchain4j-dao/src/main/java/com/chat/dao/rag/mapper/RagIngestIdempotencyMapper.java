@@ -100,4 +100,10 @@ public interface RagIngestIdempotencyMapper extends BaseMapper<RagIngestIdempote
      */
     @Delete("DELETE FROM rag_ingest_idempotency WHERE expires_at < #{now}")
     int deleteExpired(@Param("now") LocalDateTime now);
+
+    /**
+     * 删除指向指定文档版本的幂等记录：旧版本被保留策略清理后，避免旧 Idempotency-Key 回放已删除版本。
+     */
+    @Delete("DELETE FROM rag_ingest_idempotency WHERE document_id = #{documentId} AND version = #{version}")
+    int deleteByDocumentVersion(@Param("documentId") Long documentId, @Param("version") int version);
 }

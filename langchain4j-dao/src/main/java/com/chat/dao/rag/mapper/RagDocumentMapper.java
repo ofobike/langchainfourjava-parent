@@ -108,4 +108,21 @@ public interface RagDocumentMapper extends BaseMapper<RagDocumentEntity> {
             </script>
             """)
     long countByKeyword(@Param("keyword") String keyword);
+
+
+    /**
+     * 查询当前有 ACTIVE 版本的文档，用于检索时构造 active_version 过滤条件。
+     * docKey 非空时只查单个文档；返回结果里 activeVersion 一定非空。
+     */
+    @Select("""
+            <script>
+            SELECT * FROM rag_document
+            WHERE active_version IS NOT NULL
+            <if test="docKey != null and docKey != ''">
+              AND doc_key = #{docKey}
+            </if>
+            ORDER BY id
+            </script>
+            """)
+    List<RagDocumentEntity> selectActiveDocuments(@Param("docKey") String docKey);
 }

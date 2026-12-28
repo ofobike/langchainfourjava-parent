@@ -95,8 +95,19 @@ chat:
       tokenizer-model: text-embedding-3-small
       # 单篇文档正文最大字符数（JSON content 和文件解析后的文本共用）；超过返回 400，防止超大请求拖垮服务
       max-content-chars: 200000
-      # 一次向量模型调用最多携带的切片数量（embedAll 批量化，减少逐段 HTTP 往返；不参与内容指纹）
+      # 单篇文档切片数量上限，避免超大正文产生过多 embedding 请求和内存占用
+      max-chunks: 5000
+      # 一次向量模型调用最多携带的切片数量（硬上限；还会受 embedding-batch-max-tokens 限制）
       embedding-batch-size: 10
+      # 单批 embedding 的估算 token 总数上限（按切片 token 动态组批；单切片超过时单独成批）
+      embedding-batch-max-tokens: 3000
+      # 单篇文档内 embedding 批次并发度（所有文档共享该线程池上限，避免并发过高触发供应商限流）
+      embedding-max-concurrency: 4
+      # 单批 embedding 失败后的最大重试次数（不含首次）与重试退避
+      embedding-batch-retries: 2
+      embedding-batch-retry-backoff: 1s
+      # pgvector 写入每批条数，避免一次性 addAll 事务过大、内存占用过高
+      vector-store-batch-size: 200
       # 版本停在 INGESTING 超过该时长视为僵尸：定时任务置 FAILED 并清理向量；相同内容重试时复用该版本重跑
       stale-timeout: 30m
     # 切片级向量缓存（rag_chunk_embedding_cache）：同一文本 + 模型 + 维度命中则复用，不调用向量模型
@@ -105,8 +116,16 @@ chat:
       enabled: true
       # 最近访问后超过该时长未再访问的缓存会被定时任务清理
       ttl: 30d
+      # 命中缓存时刷新 last_accessed_at 的最小间隔，避免每次命中都写数据库；超过间隔才刷新
+      touch-interval: 1h
       # 每轮定时清理最多删除多少条，避免单次删除事务过大
       cleanup-batch-size: 1000
+    # 历史版本保留策略：控制旧版本向量/版本行无限增长（ACTIVE 版本不计入 retention）
+    versions:
+      # 每篇文档最多保留的历史 ARCHIVED 版本数量；超过后定时任务删除最旧版本的向量和版本行（含对应幂等记录）
+      retention: 5
+      # 每轮定时清理最多处理多少个待删除旧版本
+      cleanup-batch-size: 100
     # 请求级幂等（HTTP 头 Idempotency-Key）
     idempotency:
       # SUCCEEDED 结果保留时长；过期后可被新请求覆盖并被定时任务清理

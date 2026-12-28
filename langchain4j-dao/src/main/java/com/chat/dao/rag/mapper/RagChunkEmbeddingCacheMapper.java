@@ -62,7 +62,8 @@ public interface RagChunkEmbeddingCacheMapper extends BaseMapper<RagChunkEmbeddi
     int batchUpsert(@Param("entries") List<RagChunkEmbeddingCacheEntity> entries);
 
     /**
-     * 命中缓存时批量刷新 last_accessed_at，避免长期仍在使用的缓存被 TTL 清理掉。
+     * 命中缓存时按需刷新 last_accessed_at：只更新 last_accessed_at 早于 cutoff 的记录，
+     * 避免高频命中每次都产生 UPDATE（写放大）；超过 touch-interval 未刷新的热点会在下次命中刷新。
      */
     @Update("""
             <script>
@@ -70,6 +71,7 @@ public interface RagChunkEmbeddingCacheMapper extends BaseMapper<RagChunkEmbeddi
             SET last_accessed_at = CURRENT_TIMESTAMP
             WHERE embedding_model = #{embeddingModel}
               AND embedding_dimension = #{embeddingDimension}
+              AND last_accessed_at &lt; #{cutoff}
               AND chunk_hash IN
             <foreach collection="chunkHashes" item="chunkHash" open="(" separator="," close=")">
                 #{chunkHash}
@@ -78,7 +80,8 @@ public interface RagChunkEmbeddingCacheMapper extends BaseMapper<RagChunkEmbeddi
             """)
     int touchByChunkHashes(@Param("chunkHashes") Collection<String> chunkHashes,
                            @Param("embeddingModel") String embeddingModel,
-                           @Param("embeddingDimension") int embeddingDimension);
+                           @Param("embeddingDimension") int embeddingDimension,
+                           @Param("cutoff") LocalDateTime cutoff);
 
     /**
      * 按 last_accessed_at 清理指定时间之前未被访问的缓存记录。

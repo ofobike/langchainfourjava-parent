@@ -125,6 +125,13 @@ public class RagDocumentChunker {
     }
 
     /**
+     * 估算文本 token 数：供 embedding 组批按 token 预算动态分批，与切分使用同一个 tokenizer。
+     */
+    public int estimateTokens(String text) {
+        return estimate(text == null ? "" : text);
+    }
+
+    /**
      * 解析请求的来源格式：AUTO/空值时通过内容特征判断 Markdown，否则规范化为确定格式。
      * 支持 TEXT/MARKDOWN/PDF/DOC/DOCX（PDF/DOC/DOCX 主要由上传接口传入）。
      */

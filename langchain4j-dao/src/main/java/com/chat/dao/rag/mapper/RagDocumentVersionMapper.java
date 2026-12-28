@@ -3,6 +3,7 @@ package com.chat.dao.rag.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.chat.dao.rag.entity.RagDocumentVersionEntity;
 import com.chat.dao.rag.entity.RagDocumentVersionStatus;
+import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -150,4 +151,29 @@ public interface RagDocumentVersionMapper extends BaseMapper<RagDocumentVersionE
             LIMIT 200
             """)
     List<RagDocumentVersionEntity> selectStaleIngesting(@Param("cutoff") LocalDateTime cutoff);
+
+    /**
+     * 旧版本保留清理：按文档分组，取 ARCHIVED 版本按版本号倒序后超出 keep 的旧版本（每次最多 limit 条）。
+     * ACTIVE/READY/INGESTING/FAILED 不参与该查询，避免清理正在使用或可重试的版本。
+     */
+    @Select("""
+            SELECT t.id, t.document_id, t.version, t.status
+            FROM (
+                SELECT id, document_id, version, status,
+                       ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY version DESC) AS rn
+                FROM rag_document_version
+                WHERE status = 'ARCHIVED'
+            ) t
+            WHERE t.rn > #{keep}
+            ORDER BY t.document_id, t.version
+            LIMIT #{limit}
+            """)
+    List<RagDocumentVersionEntity> selectArchivedBeyondRetention(@Param("keep") int keep,
+                                                                 @Param("limit") int limit);
+
+    /**
+     * 删除指定 ARCHIVED 版本行（调用前需先清理该版本向量和对应幂等记录）。
+     */
+    @Delete("DELETE FROM rag_document_version WHERE id = #{id} AND status = 'ARCHIVED'")
+    int deleteArchivedById(@Param("id") Long id);
 }

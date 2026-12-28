@@ -2,6 +2,7 @@ package com.chat.service.controller;
 
 import com.chat.common.api.Result;
 import com.chat.service.controller.dto.RagIngestRequest;
+import com.chat.service.controller.dto.RagSearchRequest;
 import com.chat.service.service.RagFileParser;
 import com.chat.service.service.RagIngestJobService;
 import com.chat.service.service.RagService;
@@ -23,6 +24,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.util.List;
+
 /**
  * RAG 文档管理 HTTP 入口。
  *
@@ -35,8 +38,8 @@ import org.springframework.web.multipart.MultipartFile;
  *   <li>{@code GET /api/rag/ingest-jobs/{jobId}}：查询异步入库任务状态/进度/结果</li>
  *   <li>{@code GET /api/rag/documents}：分页查询文档列表（可按 docKey/title 关键字过滤）</li>
  *   <li>{@code DELETE /api/rag/documents/{docKey}}：删除文档及其所有版本、向量</li>
+ *   <li>{@code POST /api/rag/search}：向量检索，返回当前 ACTIVE 版本的相似片段</li>
  * </ul>
- * 检索（RagService.search）仍待实现，后续按同样风格补上。
  * 所有接口日志由 TraceIdFilter 写入 MDC，日志行带 [traceId=...] 可串联同一请求。
  */
 @RestController
@@ -334,5 +337,38 @@ public class RagController {
     public Result<Void> deleteDocument(@PathVariable String docKey) {
         ragService.deleteDocument(docKey);
         return Result.ok();
+    }
+
+
+    /**
+     * 向量检索：把问题转成向量，按余弦相似度在 pgvector 中匹配当前 ACTIVE 版本片段。
+     *
+     * <p>请求：{@code POST /api/rag/search}
+     * <pre>
+     * {
+     *   "query": "年假怎么计算",
+     *   "maxResults": 5,
+     *   "minScore": 0.5,
+     *   "docKey": "faq-leave"
+     * }
+     * </pre>
+     *
+     * <p>maxResults 默认 5（范围 1~20）；minScore 默认 0.5（范围 0~1）；
+     * docKey 可选，不传表示在所有文档的当前 ACTIVE 版本里检索。
+     * minScore 过滤的是 PgVector 的归一化余弦分数（原始余弦 = 2 * score - 1）。
+     */
+    @PostMapping("/search")
+    public Result<List<RagService.SearchHit>> search(@Valid @RequestBody RagSearchRequest request) {
+        int maxResults = request.getMaxResults() == null ? 5 : request.getMaxResults();
+        double minScore = request.getMinScore() == null ? 0.5 : request.getMinScore();
+        log.info("RAG search request: queryChars={}, maxResults={}, minScore={}, docKey={}",
+                request.getQuery() == null ? 0 : request.getQuery().length(),
+                maxResults, minScore, request.getDocKey());
+
+        List<RagService.SearchHit> hits = ragService.search(
+                request.getQuery(), maxResults, minScore, request.getDocKey());
+
+        log.info("RAG search response: hits={}, docKey={}", hits.size(), request.getDocKey());
+        return Result.ok(hits);
     }
 }

@@ -26,11 +26,13 @@ import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metad
 /**
  * RAG 幂等/失败恢复定时清理任务（@EnableScheduling 在 ChatServiceApplication 开启）。
  *
- * <p>每轮做三件事：
+ * <p>每轮做四件事：
  * <ol>
  *   <li>扫描超时仍为 INGESTING 的僵尸版本（updated_at 早于 now - staleTimeout）：
  *       先清理该版本残留向量（失败则保留 INGESTING 让下一轮重试），再置 FAILED；
  *       之后客户端用相同内容重试时会命中「失败版本复用」逻辑，复用同一 version 重跑。</li>
+ *   <li>按历史版本保留策略清理过旧的 ARCHIVED 版本：先删该版本向量，再删对应幂等记录和版本行，
+ *       防止旧版本向量无限增长；ACTIVE 版本不受影响。</li>
  *   <li>删除过期的 Idempotency-Key 记录（expires_at < now），防止幂等表无限增长。</li>
  *   <li>清理长期未访问的切片级向量缓存（rag_chunk_embedding_cache.last_accessed_at < now - cacheTtl），
  *       每轮最多删 cleanup-batch-size 条，避免一次删除过大事务；命中缓存时会刷新 last_accessed_at。</li>
@@ -53,6 +55,8 @@ public class RagCleanupTask {
     private final Duration staleTimeout;
     private final Duration cacheTtl;
     private final int cacheCleanupBatchSize;
+    private final int versionRetention;
+    private final int versionCleanupBatchSize;
 
     public RagCleanupTask(RagDocumentMapper ragDocumentMapper,
                           RagDocumentVersionMapper ragDocumentVersionMapper,
@@ -62,7 +66,9 @@ public class RagCleanupTask {
                           @Qualifier("embeddingStore") EmbeddingStore<TextSegment> embeddingStore,
                           @Value("${chat.rag.ingest.stale-timeout:30m}") Duration staleTimeout,
                           @Value("${chat.rag.cache.ttl:30d}") Duration cacheTtl,
-                          @Value("${chat.rag.cache.cleanup-batch-size:1000}") int cacheCleanupBatchSize) {
+                          @Value("${chat.rag.cache.cleanup-batch-size:1000}") int cacheCleanupBatchSize,
+                          @Value("${chat.rag.versions.retention:5}") int versionRetention,
+                          @Value("${chat.rag.versions.cleanup-batch-size:100}") int versionCleanupBatchSize) {
         if (staleTimeout == null || staleTimeout.toMillis() <= 0) {
             throw new IllegalArgumentException("chat.rag.ingest.stale-timeout must be positive");
         }
@@ -71,6 +77,12 @@ public class RagCleanupTask {
         }
         if (cacheCleanupBatchSize <= 0) {
             throw new IllegalArgumentException("chat.rag.cache.cleanup-batch-size must be positive");
+        }
+        if (versionRetention < 0) {
+            throw new IllegalArgumentException("chat.rag.versions.retention must not be negative");
+        }
+        if (versionCleanupBatchSize <= 0) {
+            throw new IllegalArgumentException("chat.rag.versions.cleanup-batch-size must be positive");
         }
         this.ragDocumentMapper = ragDocumentMapper;
         this.ragDocumentVersionMapper = ragDocumentVersionMapper;
@@ -81,6 +93,8 @@ public class RagCleanupTask {
         this.staleTimeout = staleTimeout;
         this.cacheTtl = cacheTtl;
         this.cacheCleanupBatchSize = cacheCleanupBatchSize;
+        this.versionRetention = versionRetention;
+        this.versionCleanupBatchSize = versionCleanupBatchSize;
     }
 
     /**
@@ -95,6 +109,9 @@ public class RagCleanupTask {
         int vectorCleanupFailed = 0;
         int expiredIdempotencyDeleted = 0;
         int expiredChunkCacheDeleted = 0;
+        int oldVersionsScanned = 0;
+        int oldVersionsDeleted = 0;
+        int oldVersionVectorCleanupFailed = 0;
 
         try {
             // 1. 超时仍为 INGESTING 的僵尸版本
@@ -146,13 +163,57 @@ public class RagCleanupTask {
                 }
             }
 
-            // 2. 清理过期的 Idempotency-Key 记录
+            // 2. 按保留策略清理过旧的 ARCHIVED 版本（先删向量，再删幂等记录和版本行）
+            if (versionRetention > 0) {
+                List<RagDocumentVersionEntity> oldVersions = ragDocumentVersionMapper
+                        .selectArchivedBeyondRetention(versionRetention, versionCleanupBatchSize);
+                oldVersionsScanned = oldVersions.size();
+                for (RagDocumentVersionEntity version : oldVersions) {
+                    RagDocumentEntity document = ragDocumentMapper.selectById(version.getDocumentId());
+                    String docKey = document == null ? null : document.getDocKey();
+                    if (docKey == null) {
+                        log.warn("RAG archived version has no document row, skip pruning: versionId={}, documentId={}",
+                                version.getId(), version.getDocumentId());
+                        continue;
+                    }
+                    try {
+                        embeddingStore.removeAll(metadataKey("doc_key").isEqualTo(docKey)
+                                .and(metadataKey("version").isEqualTo(version.getVersion())));
+                    } catch (RuntimeException e) {
+                        oldVersionVectorCleanupFailed++;
+                        log.warn("RAG archived version vector cleanup failed, will retry next run: docKey={}, "
+                                        + "version={}, versionId={}",
+                                docKey, version.getVersion(), version.getId(), e);
+                        continue;
+                    }
+                    try {
+                        int idemDeleted = ragIngestIdempotencyMapper.deleteByDocumentVersion(
+                                version.getDocumentId(), version.getVersion());
+                        int deleted = ragDocumentVersionMapper.deleteArchivedById(version.getId());
+                        if (deleted == 1) {
+                            oldVersionsDeleted++;
+                            log.info("RAG archived version pruned: docKey={}, version={}, versionId={}, "
+                                            + "vectorCleanupOk=true, idempotencyDeleted={}, retention={}",
+                                    docKey, version.getVersion(), version.getId(), idemDeleted, versionRetention);
+                        } else {
+                            log.warn("RAG archived version prune skipped (status changed?): docKey={}, version={}, "
+                                            + "versionId={}, deleted={}",
+                                    docKey, version.getVersion(), version.getId(), deleted);
+                        }
+                    } catch (RuntimeException e) {
+                        log.error("RAG archived version row delete failed: docKey={}, version={}, versionId={}",
+                                docKey, version.getVersion(), version.getId(), e);
+                    }
+                }
+            }
+
+            // 3. 清理过期的 Idempotency-Key 记录
             expiredIdempotencyDeleted = ragIngestIdempotencyMapper.deleteExpired(LocalDateTime.now());
             if (expiredIdempotencyDeleted > 0) {
                 log.info("RAG expired idempotency records deleted: count={}", expiredIdempotencyDeleted);
             }
 
-            // 3. 清理长期未访问的切片级向量缓存（每轮最多删一批）
+            // 4. 清理长期未访问的切片级向量缓存（每轮最多删一批）
             LocalDateTime cacheCutoff = LocalDateTime.now().minus(cacheTtl);
             expiredChunkCacheDeleted = ragChunkEmbeddingCacheMapper.deleteOlderThan(
                     cacheCutoff, cacheCleanupBatchSize);
@@ -162,11 +223,13 @@ public class RagCleanupTask {
             }
 
             long costMs = System.currentTimeMillis() - startMs;
-            if (staleScanned > 0 || expiredIdempotencyDeleted > 0 || expiredChunkCacheDeleted > 0) {
+            if (staleScanned > 0 || oldVersionsScanned > 0 || expiredIdempotencyDeleted > 0
+                    || expiredChunkCacheDeleted > 0) {
                 log.info("RAG cleanup run finished: staleScanned={}, markedFailed={}, vectorCleanupFailed={}, "
+                                + "oldVersionsScanned={}, oldVersionsDeleted={}, oldVersionVectorCleanupFailed={}, "
                                 + "expiredIdempotencyDeleted={}, expiredChunkCacheDeleted={}, costMs={}",
-                        staleScanned, markedFailed, vectorCleanupFailed, expiredIdempotencyDeleted,
-                        expiredChunkCacheDeleted, costMs);
+                        staleScanned, markedFailed, vectorCleanupFailed, oldVersionsScanned, oldVersionsDeleted,
+                        oldVersionVectorCleanupFailed, expiredIdempotencyDeleted, expiredChunkCacheDeleted, costMs);
             } else {
                 log.debug("RAG cleanup run: nothing to clean, costMs={}", costMs);
             }
