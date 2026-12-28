@@ -120,6 +120,10 @@ chat:
       touch-interval: 1h
       # 每轮定时清理最多删除多少条，避免单次删除事务过大
       cleanup-batch-size: 1000
+    # RAG 知识库问答（召回片段后调用大模型）配置
+    answer:
+      # 拼接进大模型提示词的知识库片段最大字符数；超过后截断，防止提示词过长
+      max-context-chars: 12000
     # 历史版本保留策略：控制旧版本向量/版本行无限增长（ACTIVE 版本不计入 retention）
     versions:
       # 每篇文档最多保留的历史 ARCHIVED 版本数量；超过后定时任务删除最旧版本的向量和版本行（含对应幂等记录）

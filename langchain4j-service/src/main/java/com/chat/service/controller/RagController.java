@@ -1,8 +1,10 @@
 package com.chat.service.controller;
 
 import com.chat.common.api.Result;
+import com.chat.service.controller.dto.RagAskRequest;
 import com.chat.service.controller.dto.RagIngestRequest;
 import com.chat.service.controller.dto.RagSearchRequest;
+import com.chat.service.service.RagAnswerService;
 import com.chat.service.service.RagFileParser;
 import com.chat.service.service.RagIngestJobService;
 import com.chat.service.service.RagService;
@@ -39,6 +41,7 @@ import java.util.List;
  *   <li>{@code GET /api/rag/documents}：分页查询文档列表（可按 docKey/title 关键字过滤）</li>
  *   <li>{@code DELETE /api/rag/documents/{docKey}}：删除文档及其所有版本、向量</li>
  *   <li>{@code POST /api/rag/search}：向量检索，返回当前 ACTIVE 版本的相似片段</li>
+ *   <li>{@code POST /api/rag/ask}：召回片段 + 拼接提示词，调用大模型生成知识库回答</li>
  * </ul>
  * 所有接口日志由 TraceIdFilter 写入 MDC，日志行带 [traceId=...] 可串联同一请求。
  */
@@ -49,13 +52,16 @@ public class RagController {
     private static final Logger log = LoggerFactory.getLogger(RagController.class);
 
     private final RagService ragService;
+    private final RagAnswerService ragAnswerService;
     private final RagIngestJobService ragIngestJobService;
     private final RagFileParser ragFileParser;
 
     public RagController(RagService ragService,
+                         RagAnswerService ragAnswerService,
                          RagIngestJobService ragIngestJobService,
                          RagFileParser ragFileParser) {
         this.ragService = ragService;
+        this.ragAnswerService = ragAnswerService;
         this.ragIngestJobService = ragIngestJobService;
         this.ragFileParser = ragFileParser;
     }
@@ -370,5 +376,42 @@ public class RagController {
 
         log.info("RAG search response: hits={}, docKey={}", hits.size(), request.getDocKey());
         return Result.ok(hits);
+    }
+
+    /**
+     * RAG 知识库问答：先向量检索召回片段，再把片段和问题拼成提示词调用大模型。
+     *
+     * <p>请求：{@code POST /api/rag/ask}
+     * <pre>
+     * {
+     *   "query": "年假怎么计算",
+     *   "maxResults": 5,
+     *   "minScore": 0.5,
+     *   "docKey": "faq-leave"
+     * }
+     * </pre>
+     *
+     * <p>响应 data 包含：
+     * <ul>
+     *   <li>{@code answer}：大模型基于召回片段生成的回答</li>
+     *   <li>{@code sources}：实际放入提示词的召回片段（docKey/version/text/score）</li>
+     * </ul>
+     * 没有召回片段时返回固定文案“根据当前知识库无法回答该问题”，且不调用大模型。
+     * 该接口是单次无状态问答，不使用 Redis 会话记忆，也不写 MySQL chat_message。
+     */
+    @PostMapping("/ask")
+    public Result<RagAnswerService.AskResult> ask(@Valid @RequestBody RagAskRequest request) {
+        int maxResults = request.getMaxResults() == null ? 5 : request.getMaxResults();
+        double minScore = request.getMinScore() == null ? 0.5 : request.getMinScore();
+        log.info("RAG ask request: queryChars={}, maxResults={}, minScore={}, docKey={}",
+                request.getQuery() == null ? 0 : request.getQuery().length(),
+                maxResults, minScore, request.getDocKey());
+
+        RagAnswerService.AskResult result = ragAnswerService.ask(
+                request.getQuery(), request.getDocKey(), maxResults, minScore);
+        log.info("RAG ask response: answerChars={}, sources={}, docKey={}",
+                result.answer() == null ? 0 : result.answer().length(),
+                result.sources().size(), request.getDocKey());
+        return Result.ok(result);
     }
 }
