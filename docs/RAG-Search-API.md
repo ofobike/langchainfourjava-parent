@@ -68,7 +68,10 @@ HTTP 200：
       "docKey": "cache-demo-001",
       "version": 2,
       "text": "员工年假按工龄计算……",
-      "score": 0.8256811715410753
+      "score": 0.8256811715410753,
+      "chunkIndex": 3,
+      "chunkHash": "a3f5c1e0d2b4a7f8c9e1b2d3a4f5c6e7d8b9a0c1d2e3f4a5b6c7d8e9f0a1b2c3",
+      "headingPath": "员工制度 > 考勤管理 > 年假规则"
     }
   ]
 }
@@ -82,6 +85,9 @@ HTTP 200：
 | `version` | integer | 命中的 ACTIVE 版本号 |
 | `text` | string | 命中切片的正文 |
 | `score` | number | PgVector 返回的归一化余弦分数，范围 `0~1`，越大越相似 |
+| `chunkIndex` | integer | 当前 ACTIVE 版本内的切片序号，从 `0` 开始；metadata 缺失时为 `-1` |
+| `chunkHash` | string | 切片文本 UTF-8 的 SHA-256 十六进制值，用于 chunk 级评测和内容标识 |
+| `headingPath` | string | Markdown 章节路径，如 `员工制度 > 考勤管理 > 年假规则`；非 Markdown 或未识别章节时为空字符串 |
 
 说明：
 
@@ -170,6 +176,9 @@ export interface RagSearchHit {
   version: number;
   text: string;
   score: number;
+  chunkIndex: number;
+  chunkHash: string;
+  headingPath: string;
 }
 
 export async function searchRag(
@@ -216,7 +225,7 @@ const hits = await searchRag({
 });
 
 hits.forEach((hit) => {
-  console.log(hit.docKey, hit.version, hit.text, hit.score);
+  console.log(hit.docKey, hit.version, hit.chunkIndex, hit.headingPath, hit.text, hit.score);
   // 如果页面需要展示原始余弦相似度：
   // const cosine = 2 * hit.score - 1;
 });

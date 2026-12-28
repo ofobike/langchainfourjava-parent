@@ -748,9 +748,21 @@ public class RagService {
     }
 
     /**
-     * 检索命中：来源文档 key、版本号、片段文本、相似度分数。
+     * 检索命中：来源文档 key、版本号、片段文本、相似度分数，
+     * 以及用于 chunk 级评测和来源定位的切片序号、内容 hash、章节路径。
+     *
+     * @param chunkIndex  当前 ACTIVE 版本内的切片序号（0 开始；缺失时为 -1）
+     * @param chunkHash   切片文本的 SHA-256（UTF-8，小写十六进制），用于内容级稳定标识
+     * @param headingPath 切片所属 Markdown 章节路径；无章节时为空字符串
      */
-    public record SearchHit(String docKey, int version, String text, double score) {
+    public record SearchHit(
+            String docKey,
+            int version,
+            String text,
+            double score,
+            int chunkIndex,
+            String chunkHash,
+            String headingPath) {
     }
 
     /**
@@ -1794,7 +1806,19 @@ public class RagService {
                 continue;
             }
             double score = match.score() == null ? 0.0 : match.score();
-            hits.add(new SearchHit(hitDocKey, hitVersion, segment.text(), score));
+            // chunk 级评测/引用定位字段：index 来自切分器 metadata，与 rag_embedding.chunk_index 一致；
+            // chunkHash 与切片缓存使用同一 SHA-256 算法；headingPath 来自 Markdown 章节解析。
+            int chunkIndex = resolveChunkIndex(segment, -1);
+            String chunkHash = sha256Hex(segment.text() == null ? "" : segment.text());
+            String headingPath = metadata.getString("heading_path");
+            hits.add(new SearchHit(
+                    hitDocKey,
+                    hitVersion,
+                    segment.text(),
+                    score,
+                    chunkIndex,
+                    chunkHash,
+                    headingPath == null ? "" : headingPath));
         }
 
         double topScore = hits.isEmpty() ? 0.0 : hits.get(0).score();

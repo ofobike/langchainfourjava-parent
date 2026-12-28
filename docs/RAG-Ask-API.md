@@ -88,7 +88,10 @@ HTTP 200：
         "docKey": "cache-demo-001",
         "version": 2,
         "text": "第1条制度：这是一份专门用于验证切片级向量缓存的测试文档……",
-        "score": 0.8521
+        "score": 0.8521,
+        "chunkIndex": 0,
+        "chunkHash": "a3f5c1e0d2b4a7f8c9e1b2d3a4f5c6e7d8b9a0c1d2e3f4a5b6c7d8e9f0a1b2c3",
+        "headingPath": ""
       }
     ]
   }
@@ -105,6 +108,9 @@ HTTP 200：
 | `sources[].version` | integer | 命中的 ACTIVE 版本号 |
 | `sources[].text` | string | 命中的知识库片段正文 |
 | `sources[].score` | number | PgVector 归一化余弦分数，`0~1`，越大越相似 |
+| `sources[].chunkIndex` | integer | 当前 ACTIVE 版本内的切片序号，从 `0` 开始 |
+| `sources[].chunkHash` | string | 切片文本 UTF-8 的 SHA-256 十六进制值 |
+| `sources[].headingPath` | string | Markdown 章节路径；无章节时为空字符串 |
 
 说明：
 
@@ -207,6 +213,9 @@ export interface RagSource {
   version: number;
   text: string;
   score: number;
+  chunkIndex: number;
+  chunkHash: string;
+  headingPath: string;
 }
 
 export interface RagAskResult {
