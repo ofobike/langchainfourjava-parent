@@ -28,15 +28,16 @@ import java.util.Optional;
 /**
  * 基于 Spring AI Alibaba Graph 的 RAG 知识库问答服务。
  *
- * <p>这是 {@link RagAnswerService} 的 Graph 编排版本，第一版把当前线性流程显式拆成节点：
+ * <p>这是 {@link RagAnswerService} 的 Graph 编排版本，把 RAG 问答流程显式拆成节点：
  * <pre>
  * START
  *   -> rewrite（第1步：RagQueryRewriter 规则清洗 + 可选大模型查询改写）
  *   -> retrieve（第2步：RagService.searchWithRewrittenQuery：问题向量化 + pgvector 余弦检索 + ACTIVE 版本过滤）
- *   -> build_context（第3步：拼接知识库上下文并裁剪来源）
- *   -> generate（第4步：拼提示词并调用大模型）
+ *   -> rerank（第3步：bge-reranker-v2-m3 对向量召回候选精排，失败回退向量排序）
+ *   -> build_context（第4步：拼接知识库上下文并裁剪来源）
+ *   -> generate（第5步：拼提示词并调用大模型）
  *   -> END
- * 无召回片段或上下文预算为空时走 refuse 节点，返回固定拒答文案，不调用大模型。
+ * 向量无召回、重排后无可用片段或上下文预算为空时走 refuse 节点，返回固定拒答文案，不调用大模型。
  * </pre>
  *
  * <p>注意：
@@ -57,6 +58,9 @@ public class RagGraphAskService {
     private static final String KEY_DOC_KEY = "docKey";
     private static final String KEY_MAX_RESULTS = "maxResults";
     private static final String KEY_MIN_SCORE = "minScore";
+    // retrieve 节点写入的向量候选片段（尚未重排）；rerank 节点读取它做精排
+    private static final String KEY_CANDIDATE_HITS = "candidateHits";
+    // rerank 节点写入的最终片段（重排成功或回退后的结果）；build_context 读取它拼上下文
     private static final String KEY_HITS = "hits";
     private static final String KEY_RETRIEVAL_QUERY = "retrievalQuery";
     private static final String KEY_REWRITE_STRATEGY = "rewriteStrategy";
@@ -68,11 +72,13 @@ public class RagGraphAskService {
     // 节点名称
     private static final String NODE_REWRITE = "rewrite";
     private static final String NODE_RETRIEVE = "retrieve";
+    private static final String NODE_RERANK = "rerank";
     private static final String NODE_BUILD_CONTEXT = "build_context";
     private static final String NODE_GENERATE = "generate";
     private static final String NODE_REFUSE = "refuse";
 
     // 路由分支名称
+    private static final String ROUTE_RERANK = "rerank";
     private static final String ROUTE_BUILD_CONTEXT = "build_context";
     private static final String ROUTE_GENERATE = "generate";
     private static final String ROUTE_REFUSE = "refuse";
@@ -81,16 +87,19 @@ public class RagGraphAskService {
     private final RagAnswerService ragAnswerService;
     private final RagQueryRewriter ragQueryRewriter;
     private final ChatModel chatModel;
+    private final RagRerankService ragRerankService;
     private final CompiledGraph graph;
 
     public RagGraphAskService(RagService ragService,
                               RagAnswerService ragAnswerService,
                               RagQueryRewriter ragQueryRewriter,
-                              ChatModel chatModel) {
+                              ChatModel chatModel,
+                              RagRerankService ragRerankService) {
         this.ragService = ragService;
         this.ragAnswerService = ragAnswerService;
         this.ragQueryRewriter = ragQueryRewriter;
         this.chatModel = chatModel;
+        this.ragRerankService = ragRerankService;
         this.graph = buildGraph();
     }
 
@@ -114,9 +123,11 @@ public class RagGraphAskService {
             stateGraph.addNode(NODE_REWRITE, AsyncNodeAction.node_async(this::rewriteNode));
             // 第 2 步：retrieve 节点 —— 问题向量化 + pgvector 余弦相似度检索 + ACTIVE 版本过滤
             stateGraph.addNode(NODE_RETRIEVE, AsyncNodeAction.node_async(this::retrieveNode));
-            // 第 3 步：build_context 节点 —— 拼接知识库上下文并裁剪来源
+            // 第 3 步：rerank 节点 —— bge-reranker-v2-m3 对向量候选片段精排，失败回退向量排序
+            stateGraph.addNode(NODE_RERANK, AsyncNodeAction.node_async(this::rerankNode));
+            // 第 4 步：build_context 节点 —— 拼接知识库上下文并裁剪来源
             stateGraph.addNode(NODE_BUILD_CONTEXT, AsyncNodeAction.node_async(this::buildContextNode));
-            // 第 4 步：generate 节点 —— 拼提示词并调用大模型
+            // 第 5 步：generate 节点 —— 拼提示词并调用大模型
             stateGraph.addNode(NODE_GENERATE, AsyncNodeAction.node_async(this::generateNode));
             // 拒答节点 —— 无召回片段或上下文为空时直接返回固定文案
             stateGraph.addNode(NODE_REFUSE, AsyncNodeAction.node_async(this::refuseNode));
@@ -125,10 +136,18 @@ public class RagGraphAskService {
             stateGraph.addEdge(StateGraph.START, NODE_REWRITE);
             stateGraph.addEdge(NODE_REWRITE, NODE_RETRIEVE);
 
-            // retrieve 后根据是否有召回片段决定走上下文拼接还是直接拒答
+            // retrieve 后根据是否有向量候选片段决定走重排还是直接拒答
             stateGraph.addConditionalEdges(
                     NODE_RETRIEVE,
                     AsyncEdgeAction.edge_async(this::routeAfterRetrieve),
+                    Map.of(
+                            ROUTE_RERANK, NODE_RERANK,
+                            ROUTE_REFUSE, NODE_REFUSE));
+
+            // rerank 后根据精排结果是否有片段决定走上下文拼接还是拒答
+            stateGraph.addConditionalEdges(
+                    NODE_RERANK,
+                    AsyncEdgeAction.edge_async(this::routeAfterRerank),
                     Map.of(
                             ROUTE_BUILD_CONTEXT, NODE_BUILD_CONTEXT,
                             ROUTE_REFUSE, NODE_REFUSE));
@@ -148,7 +167,7 @@ public class RagGraphAskService {
             CompiledGraph compiledGraph = stateGraph.compile(
                     CompileConfig.builder().recursionLimit(20).build());
             log.info("RAG Graph 初始化完成: 节点={}, 入口={}, 出口={}",
-                    List.of(NODE_REWRITE, NODE_RETRIEVE, NODE_BUILD_CONTEXT, NODE_GENERATE, NODE_REFUSE),
+                    List.of(NODE_REWRITE, NODE_RETRIEVE, NODE_RERANK, NODE_BUILD_CONTEXT, NODE_GENERATE, NODE_REFUSE),
                     StateGraph.START, StateGraph.END);
             return compiledGraph;
         } catch (GraphStateException e) {
@@ -246,6 +265,13 @@ public class RagGraphAskService {
      * embeddingStore.search(EmbeddingSearchRequest)      // pgvector 余弦距离 <=> 检索
      * buildActiveVersionFilter(activeDocuments)          // 只查当前 ACTIVE 版本
      * </pre>
+     *
+     * <p>召回数量：
+     * <ul>
+     *   <li>重排启用时，先召回 {@code chat.rag.rerank.candidate-top-k} 个候选（默认 20），
+     *       交给下一步 rerank 精排后再取 maxResults；</li>
+     *   <li>重排未启用时，直接按请求的 maxResults 召回。</li>
+     * </ul>
      * 日志里会看到：
      * <ul>
      *   <li>RAG Graph 第2步-向量检索开始</li>
@@ -258,35 +284,86 @@ public class RagGraphAskService {
         String query = state.value(KEY_QUERY, String.class).orElse(null);
         String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
         String retrievalQuery = state.value(KEY_RETRIEVAL_QUERY, String.class).orElse(null);
-        int maxResults = state.value(KEY_MAX_RESULTS, Integer.class).orElse(5);
+        int finalMaxResults = state.value(KEY_MAX_RESULTS, Integer.class).orElse(5);
         double minScore = state.value(KEY_MIN_SCORE, Double.class).orElse(0.5);
 
-        log.info("RAG Graph 第2步-向量检索开始: docKey={}, 检索查询长度={}, maxResults={}, minScore={}",
-                docKey, retrievalQuery == null ? 0 : retrievalQuery.length(), maxResults, minScore);
+        // 重排启用时多召回一些候选（默认 20），否则只召回最终需要的数量；
+        // Math.max 保证候选数不少于最终需要的 maxResults。
+        int candidateTopK = ragRerankService.isActive()
+                ? Math.max(finalMaxResults, ragRerankService.candidateTopK())
+                : finalMaxResults;
+
+        log.info("RAG Graph 第2步-向量检索开始: docKey={}, 检索查询长度={}, 最终TopK={}, 向量召回候选数={}, minScore={}, 重排启用={}",
+                docKey, retrievalQuery == null ? 0 : retrievalQuery.length(),
+                finalMaxResults, candidateTopK, minScore, ragRerankService.isActive());
 
         // 这里不调用 ragService.search(...)，因为那会再次执行查询改写；
         // 使用 searchWithRewrittenQuery 直接复用 rewrite 节点产出的 retrievalQuery。
         List<RagService.SearchHit> hits = ragService.searchWithRewrittenQuery(
-                query, retrievalQuery, maxResults, minScore, docKey);
+                query, retrievalQuery, candidateTopK, minScore, docKey);
         double topScore = hits.isEmpty() ? 0.0 : hits.get(0).score();
-        log.info("RAG Graph 第2步-向量检索完成: docKey={}, 命中数={}, 最高分={}",
+        log.info("RAG Graph 第2步-向量检索完成: docKey={}, 候选数={}, 最高向量分={}",
                 docKey, hits.size(), topScore);
 
         Map<String, Object> updates = new HashMap<>();
+        // 先存到 candidateHits，供 rerank 节点读取；最终片段由 rerank 节点写入 KEY_HITS
+        updates.put(KEY_CANDIDATE_HITS, hits);
+        return updates;
+    }
+
+    /**
+     * 第 3 步 rerank 节点：调用 bge-reranker-v2-m3 对向量召回候选精排。
+     *
+     * <p>为什么重排使用原始问题而不是 retrievalQuery：
+     * retrievalQuery 只用于向量召回；重排需要判断“片段是否能回答用户原问题”，
+     * 所以使用 KEY_QUERY（原始问题），避免查询改写偏差影响精排。
+     *
+     * <p>重排流程：
+     * <ol>
+     *   <li>读取 retrieve 节点写入的 candidateHits；</li>
+     *   <li>调用 {@link RagRerankService#rerank(String, List, int)}；</li>
+     *   <li>重排成功：按 rerankScore 降序取 finalMaxResults，低于 minRerankScore 的片段被过滤；</li>
+     *   <li>重排关闭/失败：回退向量排序结果，保证问答流程不中断；</li>
+     *   <li>把最终片段写入 KEY_HITS，供 build_context 节点拼接上下文。</li>
+     * </ol>
+     */
+    private Map<String, Object> rerankNode(OverAllState state) {
+        String query = state.value(KEY_QUERY, String.class).orElse(null);
+        String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
+        List<RagService.SearchHit> candidates = getHits(state, KEY_CANDIDATE_HITS);
+        int finalMaxResults = state.value(KEY_MAX_RESULTS, Integer.class).orElse(5);
+
+        log.info("RAG Graph 第3步-重排开始: docKey={}, 向量候选数={}, 最终TopK={}, 重排启用={}, endpointConfigured={}",
+                docKey, candidates.size(), finalMaxResults,
+                ragRerankService.isEnabled(), ragRerankService.isActive());
+
+        // 传入原始问题 query 做重排；重排服务内部负责超时、解析和失败回退
+        RagRerankService.RerankResult rerankResult =
+                ragRerankService.rerank(query, candidates, finalMaxResults);
+        List<RagService.SearchHit> hits = rerankResult.hits();
+        Double topRerankScore = hits.isEmpty() ? null : hits.get(0).rerankScore();
+
+        log.info("RAG Graph 第3步-重排完成: docKey={}, 候选数={}, 保留数={}, 是否实际重排={}, 是否回退={}, 最高重排分={}",
+                docKey, candidates.size(), hits.size(),
+                rerankResult.reranked(), rerankResult.fallback(),
+                topRerankScore == null ? "无" : String.format("%.4f", topRerankScore));
+
+        Map<String, Object> updates = new HashMap<>();
+        // KEY_HITS 是最终用于上下文拼接和返回 sources 的片段
         updates.put(KEY_HITS, hits);
         return updates;
     }
 
     /**
-     * 第 3 步 build_context 节点：复用 RagAnswerService 的上下文拼接和长度裁剪逻辑。
+     * 第 4 步 build_context 节点：复用 RagAnswerService 的上下文拼接和长度裁剪逻辑。
      * 返回的 includedHits 只包含真正放入上下文的来源，和最终 sources 保持一致。
      */
     private Map<String, Object> buildContextNode(OverAllState state) {
         List<RagService.SearchHit> hits = getHits(state, KEY_HITS);
-        log.info("RAG Graph 第3步-上下文拼接开始: 召回片段数={}", hits.size());
+        log.info("RAG Graph 第4步-上下文拼接开始: 重排后片段数={}", hits.size());
         RagAnswerService.ContextResult context = ragAnswerService.buildContext(hits);
 
-        log.info("RAG Graph 第3步-上下文拼接完成: 召回片段数={}, 实际放入来源数={}, 上下文字符数={}",
+        log.info("RAG Graph 第4步-上下文拼接完成: 重排后片段数={}, 实际放入来源数={}, 上下文字符数={}",
                 hits.size(), context.hits().size(), context.text().length());
 
         Map<String, Object> updates = new HashMap<>();
@@ -296,14 +373,14 @@ public class RagGraphAskService {
     }
 
     /**
-     * 第 4 步 generate 节点：使用原始问题和知识库上下文构造提示词，调用现有 LangChain4j ChatModel。
+     * 第 5 步 generate 节点：使用原始问题和知识库上下文构造提示词，调用现有 LangChain4j ChatModel。
      */
     private Map<String, Object> generateNode(OverAllState state) {
         String query = state.value(KEY_QUERY, String.class).orElse(null);
         String contextText = state.value(KEY_CONTEXT_TEXT, String.class).orElse("");
         List<RagService.SearchHit> includedHits = getHits(state, KEY_INCLUDED_HITS);
 
-        log.info("RAG Graph 第4步-生成回答开始: 来源数={}, 上下文字符数={}",
+        log.info("RAG Graph 第5步-生成回答开始: 来源数={}, 上下文字符数={}",
                 includedHits.size(), contextText.length());
 
         // 与普通版 RagAnswerService 使用同一套 Prompt 构造逻辑，避免两个接口答案口径不一致
@@ -311,7 +388,7 @@ public class RagGraphAskService {
         List<ChatMessage> messages = List.of(
                 SystemMessage.from(RagAnswerService.SYSTEM_PROMPT),
                 UserMessage.from(userPrompt));
-        log.info("RAG Graph 第4步-提示词构造完成: 来源数={}, 上下文字符数={}, 提示词字符数={}",
+        log.info("RAG Graph 第5步-提示词构造完成: 来源数={}, 上下文字符数={}, 提示词字符数={}",
                 includedHits.size(), contextText.length(), userPrompt.length());
 
         long modelStartNanos = System.nanoTime();
@@ -331,7 +408,7 @@ public class RagGraphAskService {
             throw new BusinessException(500, "知识库问答失败: 大模型返回为空");
         }
 
-        log.info("RAG Graph 第4步-生成回答完成: 来源数={}, 答案字符数={}, 模型耗时={}ms",
+        log.info("RAG Graph 第5步-生成回答完成: 来源数={}, 答案字符数={}, 模型耗时={}ms",
                 includedHits.size(), answer.length(),
                 (System.nanoTime() - modelStartNanos) / 1_000_000);
 
@@ -355,10 +432,17 @@ public class RagGraphAskService {
         return updates;
     }
 
-    /** retrieve 之后的条件边：有召回片段就拼上下文，否则直接拒答。 */
+    /** retrieve 之后的条件边：有向量候选就进入重排，否则直接拒答。 */
     private String routeAfterRetrieve(OverAllState state) {
+        boolean hasCandidates = !getHits(state, KEY_CANDIDATE_HITS).isEmpty();
+        log.info("RAG Graph 路由: retrieve -> {}", hasCandidates ? ROUTE_RERANK : ROUTE_REFUSE);
+        return hasCandidates ? ROUTE_RERANK : ROUTE_REFUSE;
+    }
+
+    /** rerank 之后的条件边：重排后还有片段就拼上下文，否则拒答。 */
+    private String routeAfterRerank(OverAllState state) {
         boolean hasHits = !getHits(state, KEY_HITS).isEmpty();
-        log.info("RAG Graph 路由: retrieve -> {}", hasHits ? ROUTE_BUILD_CONTEXT : ROUTE_REFUSE);
+        log.info("RAG Graph 路由: rerank -> {}", hasHits ? ROUTE_BUILD_CONTEXT : ROUTE_REFUSE);
         return hasHits ? ROUTE_BUILD_CONTEXT : ROUTE_REFUSE;
     }
 
@@ -415,7 +499,8 @@ public class RagGraphAskService {
                     asDouble(map.get("score")),
                     asInt(map.get("chunkIndex")),
                     asString(map.get("chunkHash")),
-                    asString(map.get("headingPath")));
+                    asString(map.get("headingPath")),
+                    asNullableDouble(map.get("rerankScore")));
         }
         log.warn("RAG Graph 状态中无法识别的来源片段类型: {}", item == null ? "null" : item.getClass().getName());
         return null;
@@ -437,6 +522,16 @@ public class RagGraphAskService {
             return number.doubleValue();
         }
         return value == null ? 0.0 : Double.parseDouble(String.valueOf(value));
+    }
+
+    private Double asNullableDouble(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        return Double.parseDouble(String.valueOf(value));
     }
 
     private BusinessException findBusinessException(Throwable throwable) {

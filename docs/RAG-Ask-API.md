@@ -108,6 +108,7 @@ HTTP 200：
 | `sources[].version` | integer | 命中的 ACTIVE 版本号 |
 | `sources[].text` | string | 命中的知识库片段正文 |
 | `sources[].score` | number | PgVector 归一化余弦分数，`0~1`，越大越相似 |
+| `sources[].rerankScore` | number | 可选；Graph 接口启用重排后返回，bge-reranker-v2-m3 相关性分数，`0~1`，越大越相关 |
 | `sources[].chunkIndex` | integer | 当前 ACTIVE 版本内的切片序号，从 `0` 开始 |
 | `sources[].chunkHash` | string | 切片文本 UTF-8 的 SHA-256 十六进制值 |
 | `sources[].headingPath` | string | Markdown 章节路径；无章节时为空字符串 |
@@ -213,6 +214,7 @@ export interface RagSource {
   version: number;
   text: string;
   score: number;
+  rerankScore?: number;
   chunkIndex: number;
   chunkHash: string;
   headingPath: string;
@@ -293,7 +295,7 @@ curl -X POST http://localhost:18080/api/rag/ask \
 
 - 当前是同步非流式问答；需要 SSE 流式输出时可另加 `/api/rag/ask/stream`；
 - 当前是单次无状态问答，不支持多轮对话记忆；
-- 当前不做 rerank，只按向量相似度顺序取片段；
+- `/api/rag/ask` 当前不做 rerank，只按向量相似度顺序取片段；`/api/rag/ask/graph` 已接入可选 `bge-reranker-v2-m3` 重排节点，启用后按 `rerankScore` 排序并返回该字段；
 - 当前不返回文档标题、章节路径等字段；如需展示可结合 `GET /api/rag/documents` 映射 `docKey -> title`；
 - 知识库无命中时不会调用大模型，直接返回固定不可回答文案；
 - 查询改写当前只支持规则清洗 + 可选大模型单次改写，不做多查询拆分、RRF 融合和多轮指代消解；回答提示词中的用户问题仍使用原始问题。

@@ -424,8 +424,8 @@ public class RagController {
      * Graph 版 RAG 知识库问答：请求参数、返回结构和 {@code POST /api/rag/ask} 完全一致。
      *
      * <p>流程使用 Spring AI Alibaba Graph 显式编排：
-     * {@code retrieve -> build_context -> generate -> END}，
-     * 无召回片段或上下文为空时走 {@code refuse} 分支返回固定拒答文案。
+     * {@code rewrite -> retrieve -> rerank -> build_context -> generate -> END}，
+     * 无召回片段、重排后无片段或上下文为空时走 {@code refuse} 分支返回固定拒答文案。
      * 当前是单次无状态问答，不启用 checkpoint，不读写 Redis 会话记忆，也不写 MySQL 聊天记录。
      */
     @PostMapping("/ask/graph")

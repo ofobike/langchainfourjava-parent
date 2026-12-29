@@ -11,6 +11,7 @@ import com.chat.dao.rag.mapper.RagDocumentMapper;
 import com.chat.dao.rag.mapper.RagDocumentVersionMapper;
 import com.chat.dao.rag.mapper.RagIngestIdempotencyMapper;
 import com.chat.service.trace.TraceContext;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import dev.langchain4j.data.document.Document;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.embedding.Embedding;
@@ -754,6 +755,7 @@ public class RagService {
      * @param chunkIndex  当前 ACTIVE 版本内的切片序号（0 开始；缺失时为 -1）
      * @param chunkHash   切片文本的 SHA-256（UTF-8，小写十六进制），用于内容级稳定标识
      * @param headingPath 切片所属 Markdown 章节路径；无章节时为空字符串
+     * @param rerankScore 重排分数（bge-reranker-v2-m3 输出，0~1）；未经过重排时为 null
      */
     public record SearchHit(
             String docKey,
@@ -762,7 +764,19 @@ public class RagService {
             double score,
             int chunkIndex,
             String chunkHash,
-            String headingPath) {
+            String headingPath,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Double rerankScore) {
+
+        /** 兼容未经过重排的普通检索：rerankScore 为空。 */
+        public SearchHit(String docKey, int version, String text, double score,
+                         int chunkIndex, String chunkHash, String headingPath) {
+            this(docKey, version, text, score, chunkIndex, chunkHash, headingPath, null);
+        }
+
+        /** 重排后生成新的 SearchHit：保留向量 score，同时写入 rerankScore。 */
+        public SearchHit withRerankScore(double rerankScore) {
+            return new SearchHit(docKey, version, text, score, chunkIndex, chunkHash, headingPath, rerankScore);
+        }
     }
 
     /**
