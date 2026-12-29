@@ -28,6 +28,8 @@
     <langchain4j.version>1.17.2</langchain4j.version>
     <!-- langchain4j 的 Spring Boot 集成独立于核心版本线，始终带 -beta 后缀 -->
     <langchain4j-spring.version>1.17.2-beta27</langchain4j-spring.version>
+    <!-- Spring AI Alibaba Graph 1.x 对齐 Spring Boot 3.5 / Spring AI 1.x，用于 RAG 流程编排 -->
+    <spring-ai-alibaba.version>1.1.2.0</spring-ai-alibaba.version>
     <mybatis-plus.version>3.5.19</mybatis-plus.version>
   </properties>
 
@@ -50,6 +52,11 @@
         <groupId>dev.langchain4j</groupId>
         <artifactId>langchain4j-open-ai-spring-boot-starter</artifactId>
         <version>${langchain4j-spring.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.alibaba.cloud.ai</groupId>
+        <artifactId>spring-ai-alibaba-graph-core</artifactId>
+        <version>${spring-ai-alibaba.version}</version>
       </dependency>
       <dependency>
         <groupId>com.baomidou</groupId>

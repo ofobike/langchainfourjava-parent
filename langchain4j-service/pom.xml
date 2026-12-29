@@ -45,6 +45,11 @@
       <groupId>dev.langchain4j</groupId>
       <artifactId>langchain4j-open-ai-spring-boot-starter</artifactId>
     </dependency>
+    <!-- Spring AI Alibaba Graph：只用于 RAG 回答流程编排，模型调用仍复用 LangChain4j -->
+    <dependency>
+      <groupId>com.alibaba.cloud.ai</groupId>
+      <artifactId>spring-ai-alibaba-graph-core</artifactId>
+    </dependency>
     <!-- PDF/DOC/DOCX 等二进制文档解析（Apache Tika，版本由 LangChain4j BOM 管理） -->
     <dependency>
       <groupId>dev.langchain4j</groupId>

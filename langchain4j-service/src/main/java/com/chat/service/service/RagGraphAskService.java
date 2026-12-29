@@ -1,0 +1,452 @@
+package com.chat.service.service;
+
+import com.alibaba.cloud.ai.graph.CompileConfig;
+import com.alibaba.cloud.ai.graph.CompiledGraph;
+import com.alibaba.cloud.ai.graph.KeyStrategy;
+import com.alibaba.cloud.ai.graph.KeyStrategyFactory;
+import com.alibaba.cloud.ai.graph.OverAllState;
+import com.alibaba.cloud.ai.graph.StateGraph;
+import com.alibaba.cloud.ai.graph.action.AsyncEdgeAction;
+import com.alibaba.cloud.ai.graph.action.AsyncNodeAction;
+import com.alibaba.cloud.ai.graph.exception.GraphStateException;
+import com.chat.common.exception.BusinessException;
+import dev.langchain4j.data.message.ChatMessage;
+import dev.langchain4j.data.message.SystemMessage;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.response.ChatResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+/**
+ * 基于 Spring AI Alibaba Graph 的 RAG 知识库问答服务。
+ *
+ * <p>这是 {@link RagAnswerService} 的 Graph 编排版本，第一版把当前线性流程显式拆成节点：
+ * <pre>
+ * START
+ *   -> rewrite（第1步：RagQueryRewriter 规则清洗 + 可选大模型查询改写）
+ *   -> retrieve（第2步：RagService.searchWithRewrittenQuery：问题向量化 + pgvector 余弦检索 + ACTIVE 版本过滤）
+ *   -> build_context（第3步：拼接知识库上下文并裁剪来源）
+ *   -> generate（第4步：拼提示词并调用大模型）
+ *   -> END
+ * 无召回片段或上下文预算为空时走 refuse 节点，返回固定拒答文案，不调用大模型。
+ * </pre>
+ *
+ * <p>注意：
+ * <ul>
+ *   <li>Graph 只负责流程编排，模型调用仍使用现有的 LangChain4j {@link ChatModel}；</li>
+ *   <li>查询改写只影响 retrieve 使用的 retrievalQuery，generate 仍使用用户原始问题；</li>
+ *   <li>当前不启用 checkpoint，单次请求无状态，不读写 Redis 会话记忆，也不写 MySQL 聊天记录；</li>
+ *   <li>节点和路由的日志使用中文，便于和现有 RAG 检索日志串联排查。</li>
+ * </ul>
+ */
+@Service
+public class RagGraphAskService {
+
+    private static final Logger log = LoggerFactory.getLogger(RagGraphAskService.class);
+
+    // 状态 key：统一集中定义，避免节点之间用魔法字符串
+    private static final String KEY_QUERY = "query";
+    private static final String KEY_DOC_KEY = "docKey";
+    private static final String KEY_MAX_RESULTS = "maxResults";
+    private static final String KEY_MIN_SCORE = "minScore";
+    private static final String KEY_HITS = "hits";
+    private static final String KEY_RETRIEVAL_QUERY = "retrievalQuery";
+    private static final String KEY_REWRITE_STRATEGY = "rewriteStrategy";
+    private static final String KEY_REWRITE_FALLBACK = "rewriteFallback";
+    private static final String KEY_CONTEXT_TEXT = "contextText";
+    private static final String KEY_INCLUDED_HITS = "includedHits";
+    private static final String KEY_ANSWER = "answer";
+
+    // 节点名称
+    private static final String NODE_REWRITE = "rewrite";
+    private static final String NODE_RETRIEVE = "retrieve";
+    private static final String NODE_BUILD_CONTEXT = "build_context";
+    private static final String NODE_GENERATE = "generate";
+    private static final String NODE_REFUSE = "refuse";
+
+    // 路由分支名称
+    private static final String ROUTE_BUILD_CONTEXT = "build_context";
+    private static final String ROUTE_GENERATE = "generate";
+    private static final String ROUTE_REFUSE = "refuse";
+
+    private final RagService ragService;
+    private final RagAnswerService ragAnswerService;
+    private final RagQueryRewriter ragQueryRewriter;
+    private final ChatModel chatModel;
+    private final CompiledGraph graph;
+
+    public RagGraphAskService(RagService ragService,
+                              RagAnswerService ragAnswerService,
+                              RagQueryRewriter ragQueryRewriter,
+                              ChatModel chatModel) {
+        this.ragService = ragService;
+        this.ragAnswerService = ragAnswerService;
+        this.ragQueryRewriter = ragQueryRewriter;
+        this.chatModel = chatModel;
+        this.graph = buildGraph();
+    }
+
+    /**
+     * 编译 RAG Graph。只在启动时执行一次，后续请求复用同一个 CompiledGraph。
+     *
+     * <p>当前流程和 {@link RagAnswerService#ask} 保持一致：检索为空直接拒答；
+     * 上下文预算为空也拒答；有片段时才调用大模型。
+     */
+    private CompiledGraph buildGraph() {
+        try {
+            // 所有 key 使用 REPLACE 策略：节点返回的新值直接覆盖旧值，不做列表追加
+            KeyStrategyFactory keyStrategyFactory = KeyStrategy.builder()
+                    .defaultStrategy(KeyStrategy.REPLACE)
+                    .build();
+
+            StateGraph stateGraph = new StateGraph("rag-ask-graph", keyStrategyFactory);
+
+            // 节点只做业务动作，流程走向由下面的边和条件边决定
+            // 第 1 步：rewrite 节点 —— 调用 RagQueryRewriter 做规则清洗 + 可选大模型查询改写
+            stateGraph.addNode(NODE_REWRITE, AsyncNodeAction.node_async(this::rewriteNode));
+            // 第 2 步：retrieve 节点 —— 问题向量化 + pgvector 余弦相似度检索 + ACTIVE 版本过滤
+            stateGraph.addNode(NODE_RETRIEVE, AsyncNodeAction.node_async(this::retrieveNode));
+            // 第 3 步：build_context 节点 —— 拼接知识库上下文并裁剪来源
+            stateGraph.addNode(NODE_BUILD_CONTEXT, AsyncNodeAction.node_async(this::buildContextNode));
+            // 第 4 步：generate 节点 —— 拼提示词并调用大模型
+            stateGraph.addNode(NODE_GENERATE, AsyncNodeAction.node_async(this::generateNode));
+            // 拒答节点 —— 无召回片段或上下文为空时直接返回固定文案
+            stateGraph.addNode(NODE_REFUSE, AsyncNodeAction.node_async(this::refuseNode));
+
+            // START -> rewrite -> retrieve
+            stateGraph.addEdge(StateGraph.START, NODE_REWRITE);
+            stateGraph.addEdge(NODE_REWRITE, NODE_RETRIEVE);
+
+            // retrieve 后根据是否有召回片段决定走上下文拼接还是直接拒答
+            stateGraph.addConditionalEdges(
+                    NODE_RETRIEVE,
+                    AsyncEdgeAction.edge_async(this::routeAfterRetrieve),
+                    Map.of(
+                            ROUTE_BUILD_CONTEXT, NODE_BUILD_CONTEXT,
+                            ROUTE_REFUSE, NODE_REFUSE));
+
+            // build_context 后根据实际放入上下文的片段数量决定生成还是拒答
+            stateGraph.addConditionalEdges(
+                    NODE_BUILD_CONTEXT,
+                    AsyncEdgeAction.edge_async(this::routeAfterBuildContext),
+                    Map.of(
+                            ROUTE_GENERATE, NODE_GENERATE,
+                            ROUTE_REFUSE, NODE_REFUSE));
+
+            stateGraph.addEdge(NODE_GENERATE, StateGraph.END);
+            stateGraph.addEdge(NODE_REFUSE, StateGraph.END);
+
+            // 当前没有循环重试，recursionLimit 留出余量即可
+            CompiledGraph compiledGraph = stateGraph.compile(
+                    CompileConfig.builder().recursionLimit(20).build());
+            log.info("RAG Graph 初始化完成: 节点={}, 入口={}, 出口={}",
+                    List.of(NODE_REWRITE, NODE_RETRIEVE, NODE_BUILD_CONTEXT, NODE_GENERATE, NODE_REFUSE),
+                    StateGraph.START, StateGraph.END);
+            return compiledGraph;
+        } catch (GraphStateException e) {
+            throw new IllegalStateException("RAG Graph 初始化失败", e);
+        }
+    }
+
+    /**
+     * 执行一次 Graph 问答。
+     *
+     * @param query      用户原始问题（回答阶段仍使用原始问题，不使用检索改写后的查询）
+     * @param docKey     可选，只检索该文档的 ACTIVE 版本
+     * @param maxResults 召回片段数量，范围由 RagService 校验
+     * @param minScore   召回阈值（归一化余弦分数，0~1）
+     * @return 与 {@link RagAnswerService#ask} 相同结构的答案和来源片段
+     */
+    public RagAnswerService.AskResult ask(String query, String docKey, int maxResults, double minScore) {
+        long startNanos = System.nanoTime();
+        log.info("RAG Graph 问答开始: docKey={}, queryChars={}, maxResults={}, minScore={}",
+                docKey, query == null ? 0 : query.length(), maxResults, minScore);
+
+        Map<String, Object> input = new HashMap<>();
+        input.put(KEY_QUERY, query);
+        // 使用空字符串代替 null，避免 Graph 状态序列化对 null 的处理差异；节点内会归一化为 null
+        input.put(KEY_DOC_KEY, docKey == null ? "" : docKey);
+        input.put(KEY_MAX_RESULTS, maxResults);
+        input.put(KEY_MIN_SCORE, minScore);
+
+        try {
+            Optional<OverAllState> result = graph.invoke(input);
+            OverAllState state = result.orElseThrow(
+                    () -> new BusinessException(500, "知识库问答失败: Graph 未返回状态"));
+
+            String answer = state.value(KEY_ANSWER, String.class).orElse(null);
+            List<RagService.SearchHit> sources = getHits(state, KEY_INCLUDED_HITS);
+            if (answer == null || answer.isBlank()) {
+                log.error("RAG Graph 问答结束但答案为空: docKey={}, sources={}", docKey, sources.size());
+                throw new BusinessException(500, "知识库问答失败: Graph 未生成答案");
+            }
+
+            log.info("RAG Graph 问答完成: docKey={}, sources={}, answerChars={}, totalCostMs={}",
+                    docKey, sources.size(), answer.length(),
+                    (System.nanoTime() - startNanos) / 1_000_000);
+            return new RagAnswerService.AskResult(answer, List.copyOf(sources));
+        } catch (Exception e) {
+            // 节点内部可能抛出 BusinessException（参数错误/模型调用失败等），Graph 可能包装一层异常；
+            // 这里沿 cause 链找回原始 BusinessException，保持和现有 /api/rag/ask 一致的状态码和错误文案。
+            BusinessException businessException = findBusinessException(e);
+            if (businessException != null) {
+                throw businessException;
+            }
+            log.error("RAG Graph 执行失败: docKey={}, queryChars={}",
+                    docKey, query == null ? 0 : query.length(), e);
+            throw new BusinessException(500, "知识库问答失败: Graph 执行失败", e);
+        }
+    }
+
+    /**
+     * 第 1 步 rewrite 节点：把用户原始问题改写成更适合向量检索的查询。
+     *
+     * <p>具体代码入口在 {@link RagQueryRewriter#rewrite(String, String)}：
+     * <ol>
+     *   <li>规则清洗：NFKC、空白折叠、去首尾标点；</li>
+     *   <li>可选大模型改写：口语化长问题改写成简洁检索查询；</li>
+     *   <li>失败/超长/为空自动回退原始问题。</li>
+     * </ol>
+     * 改写结果只用于下一步向量检索，最终回答仍使用原始问题。
+     */
+    private Map<String, Object> rewriteNode(OverAllState state) {
+        String query = state.value(KEY_QUERY, String.class).orElse(null);
+        String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
+
+        log.info("RAG Graph 第1步-查询改写开始: docKey={}, 原始问题长度={}",
+                docKey, query == null ? 0 : query.length());
+        RagQueryRewriter.RewriteResult rewriteResult = ragQueryRewriter.rewrite(query, docKey);
+        String retrievalQuery = rewriteResult.effectiveQuery();
+        log.info("RAG Graph 第1步-查询改写完成: docKey={}, 原始问题长度={}, 检索查询长度={}, 策略={}, 是否回退={}",
+                docKey, query == null ? 0 : query.length(), retrievalQuery.length(),
+                rewriteResult.strategyLabel(), rewriteResult.fallback());
+
+        Map<String, Object> updates = new HashMap<>();
+        updates.put(KEY_RETRIEVAL_QUERY, retrievalQuery);
+        updates.put(KEY_REWRITE_STRATEGY, rewriteResult.strategyLabel());
+        updates.put(KEY_REWRITE_FALLBACK, rewriteResult.fallback());
+        return updates;
+    }
+
+    /**
+     * 第 2 步 retrieve 节点：问题向量化 + pgvector 余弦相似度检索。
+     *
+     * <p>这里调用 {@link RagService#searchWithRewrittenQuery(String, String, int, double, String)}，
+     * 不再重复查询改写；真正的向量化和余弦检索代码在 RagService.executeSearch 中：
+     * <pre>
+     * embeddingModel.embed(retrievalQuery)              // 问题转成 1024 维向量
+     * embeddingStore.search(EmbeddingSearchRequest)      // pgvector 余弦距离 <=> 检索
+     * buildActiveVersionFilter(activeDocuments)          // 只查当前 ACTIVE 版本
+     * </pre>
+     * 日志里会看到：
+     * <ul>
+     *   <li>RAG Graph 第2步-向量检索开始</li>
+     *   <li>RAG 检索问题向量化完成</li>
+     *   <li>RAG 检索完成（命中数、最高分、耗时）</li>
+     *   <li>RAG Graph 第2步-向量检索完成</li>
+     * </ul>
+     */
+    private Map<String, Object> retrieveNode(OverAllState state) {
+        String query = state.value(KEY_QUERY, String.class).orElse(null);
+        String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
+        String retrievalQuery = state.value(KEY_RETRIEVAL_QUERY, String.class).orElse(null);
+        int maxResults = state.value(KEY_MAX_RESULTS, Integer.class).orElse(5);
+        double minScore = state.value(KEY_MIN_SCORE, Double.class).orElse(0.5);
+
+        log.info("RAG Graph 第2步-向量检索开始: docKey={}, 检索查询长度={}, maxResults={}, minScore={}",
+                docKey, retrievalQuery == null ? 0 : retrievalQuery.length(), maxResults, minScore);
+
+        // 这里不调用 ragService.search(...)，因为那会再次执行查询改写；
+        // 使用 searchWithRewrittenQuery 直接复用 rewrite 节点产出的 retrievalQuery。
+        List<RagService.SearchHit> hits = ragService.searchWithRewrittenQuery(
+                query, retrievalQuery, maxResults, minScore, docKey);
+        double topScore = hits.isEmpty() ? 0.0 : hits.get(0).score();
+        log.info("RAG Graph 第2步-向量检索完成: docKey={}, 命中数={}, 最高分={}",
+                docKey, hits.size(), topScore);
+
+        Map<String, Object> updates = new HashMap<>();
+        updates.put(KEY_HITS, hits);
+        return updates;
+    }
+
+    /**
+     * 第 3 步 build_context 节点：复用 RagAnswerService 的上下文拼接和长度裁剪逻辑。
+     * 返回的 includedHits 只包含真正放入上下文的来源，和最终 sources 保持一致。
+     */
+    private Map<String, Object> buildContextNode(OverAllState state) {
+        List<RagService.SearchHit> hits = getHits(state, KEY_HITS);
+        log.info("RAG Graph 第3步-上下文拼接开始: 召回片段数={}", hits.size());
+        RagAnswerService.ContextResult context = ragAnswerService.buildContext(hits);
+
+        log.info("RAG Graph 第3步-上下文拼接完成: 召回片段数={}, 实际放入来源数={}, 上下文字符数={}",
+                hits.size(), context.hits().size(), context.text().length());
+
+        Map<String, Object> updates = new HashMap<>();
+        updates.put(KEY_CONTEXT_TEXT, context.text());
+        updates.put(KEY_INCLUDED_HITS, context.hits());
+        return updates;
+    }
+
+    /**
+     * 第 4 步 generate 节点：使用原始问题和知识库上下文构造提示词，调用现有 LangChain4j ChatModel。
+     */
+    private Map<String, Object> generateNode(OverAllState state) {
+        String query = state.value(KEY_QUERY, String.class).orElse(null);
+        String contextText = state.value(KEY_CONTEXT_TEXT, String.class).orElse("");
+        List<RagService.SearchHit> includedHits = getHits(state, KEY_INCLUDED_HITS);
+
+        log.info("RAG Graph 第4步-生成回答开始: 来源数={}, 上下文字符数={}",
+                includedHits.size(), contextText.length());
+
+        // 与普通版 RagAnswerService 使用同一套 Prompt 构造逻辑，避免两个接口答案口径不一致
+        String userPrompt = ragAnswerService.buildUserPrompt(contextText, query);
+        List<ChatMessage> messages = List.of(
+                SystemMessage.from(RagAnswerService.SYSTEM_PROMPT),
+                UserMessage.from(userPrompt));
+        log.info("RAG Graph 第4步-提示词构造完成: 来源数={}, 上下文字符数={}, 提示词字符数={}",
+                includedHits.size(), contextText.length(), userPrompt.length());
+
+        long modelStartNanos = System.nanoTime();
+        ChatResponse response;
+        try {
+            response = chatModel.chat(messages);
+        } catch (RuntimeException e) {
+            log.error("RAG Graph 大模型调用失败: 来源数={}, 提示词字符数={}",
+                    includedHits.size(), userPrompt.length(), e);
+            throw new BusinessException(500, "知识库问答失败: 大模型调用失败", e);
+        }
+
+        String answer = response == null || response.aiMessage() == null
+                ? null : response.aiMessage().text();
+        if (answer == null || answer.isBlank()) {
+            log.error("RAG Graph 大模型返回为空: 来源数={}", includedHits.size());
+            throw new BusinessException(500, "知识库问答失败: 大模型返回为空");
+        }
+
+        log.info("RAG Graph 第4步-生成回答完成: 来源数={}, 答案字符数={}, 模型耗时={}ms",
+                includedHits.size(), answer.length(),
+                (System.nanoTime() - modelStartNanos) / 1_000_000);
+
+        Map<String, Object> updates = new HashMap<>();
+        updates.put(KEY_ANSWER, answer);
+        return updates;
+    }
+
+    /**
+     * refuse 节点：没有可用知识库片段时返回固定拒答文案，不调用大模型，避免无资料时编造。
+     */
+    private Map<String, Object> refuseNode(OverAllState state) {
+        String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
+        String query = state.value(KEY_QUERY, String.class).orElse(null);
+        log.info("RAG Graph 无可用知识库片段，进入拒答节点: docKey={}, 原始问题长度={}",
+                docKey, query == null ? 0 : query.length());
+
+        Map<String, Object> updates = new HashMap<>();
+        updates.put(KEY_ANSWER, RagAnswerService.NO_CONTEXT_ANSWER);
+        updates.put(KEY_INCLUDED_HITS, List.of());
+        return updates;
+    }
+
+    /** retrieve 之后的条件边：有召回片段就拼上下文，否则直接拒答。 */
+    private String routeAfterRetrieve(OverAllState state) {
+        boolean hasHits = !getHits(state, KEY_HITS).isEmpty();
+        log.info("RAG Graph 路由: retrieve -> {}", hasHits ? ROUTE_BUILD_CONTEXT : ROUTE_REFUSE);
+        return hasHits ? ROUTE_BUILD_CONTEXT : ROUTE_REFUSE;
+    }
+
+    /** build_context 之后的条件边：上下文实际包含片段才调用大模型，否则拒答。 */
+    private String routeAfterBuildContext(OverAllState state) {
+        boolean hasContext = !getHits(state, KEY_INCLUDED_HITS).isEmpty();
+        log.info("RAG Graph 路由: build_context -> {}", hasContext ? ROUTE_GENERATE : ROUTE_REFUSE);
+        return hasContext ? ROUTE_GENERATE : ROUTE_REFUSE;
+    }
+
+    /** 空字符串归一化为 null，和 RagService 对 docKey 的处理保持一致。 */
+    private String normalizeDocKey(String docKey) {
+        if (docKey == null) {
+            return null;
+        }
+        String trimmed = docKey.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /**
+     * 从 Graph 状态中读取 SearchHit 列表。
+     *
+     * <p>Graph 正常执行时保留原始对象；如果将来启用序列化/检查点，列表元素可能变成 Map，
+     * 这里兼容两种形态，避免因为状态序列化方式变化导致来源丢失。
+     */
+    private List<RagService.SearchHit> getHits(OverAllState state, String key) {
+        Object value = state.value(key).orElse(null);
+        if (value == null) {
+            return List.of();
+        }
+        if (!(value instanceof List<?> rawList)) {
+            log.warn("RAG Graph 状态字段不是列表: key={}, type={}", key, value.getClass().getName());
+            return List.of();
+        }
+        List<RagService.SearchHit> hits = new ArrayList<>(rawList.size());
+        for (Object item : rawList) {
+            RagService.SearchHit hit = toSearchHit(item);
+            if (hit != null) {
+                hits.add(hit);
+            }
+        }
+        return hits;
+    }
+
+    private RagService.SearchHit toSearchHit(Object item) {
+        if (item instanceof RagService.SearchHit hit) {
+            return hit;
+        }
+        if (item instanceof Map<?, ?> map) {
+            return new RagService.SearchHit(
+                    asString(map.get("docKey")),
+                    asInt(map.get("version")),
+                    asString(map.get("text")),
+                    asDouble(map.get("score")),
+                    asInt(map.get("chunkIndex")),
+                    asString(map.get("chunkHash")),
+                    asString(map.get("headingPath")));
+        }
+        log.warn("RAG Graph 状态中无法识别的来源片段类型: {}", item == null ? "null" : item.getClass().getName());
+        return null;
+    }
+
+    private String asString(Object value) {
+        return value == null ? null : String.valueOf(value);
+    }
+
+    private int asInt(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        return value == null ? 0 : Integer.parseInt(String.valueOf(value));
+    }
+
+    private double asDouble(Object value) {
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        return value == null ? 0.0 : Double.parseDouble(String.valueOf(value));
+    }
+
+    private BusinessException findBusinessException(Throwable throwable) {
+        Throwable current = throwable;
+        while (current != null) {
+            if (current instanceof BusinessException businessException) {
+                return businessException;
+            }
+            current = current.getCause();
+        }
+        return null;
+    }
+}

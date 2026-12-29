@@ -6,6 +6,7 @@ import com.chat.service.controller.dto.RagIngestRequest;
 import com.chat.service.controller.dto.RagSearchRequest;
 import com.chat.service.service.RagAnswerService;
 import com.chat.service.service.RagFileParser;
+import com.chat.service.service.RagGraphAskService;
 import com.chat.service.service.RagIngestJobService;
 import com.chat.service.service.RagService;
 import jakarta.validation.Valid;
@@ -42,6 +43,7 @@ import java.util.List;
  *   <li>{@code DELETE /api/rag/documents/{docKey}}：删除文档及其所有版本、向量</li>
  *   <li>{@code POST /api/rag/search}：向量检索，返回当前 ACTIVE 版本的相似片段</li>
  *   <li>{@code POST /api/rag/ask}：召回片段 + 拼接提示词，调用大模型生成知识库回答</li>
+ *   <li>{@code POST /api/rag/ask/graph}：与 /ask 行为一致，使用 Spring AI Alibaba Graph 编排回答流程</li>
  * </ul>
  * 所有接口日志由 TraceIdFilter 写入 MDC，日志行带 [traceId=...] 可串联同一请求。
  */
@@ -53,15 +55,18 @@ public class RagController {
 
     private final RagService ragService;
     private final RagAnswerService ragAnswerService;
+    private final RagGraphAskService ragGraphAskService;
     private final RagIngestJobService ragIngestJobService;
     private final RagFileParser ragFileParser;
 
     public RagController(RagService ragService,
                          RagAnswerService ragAnswerService,
+                         RagGraphAskService ragGraphAskService,
                          RagIngestJobService ragIngestJobService,
                          RagFileParser ragFileParser) {
         this.ragService = ragService;
         this.ragAnswerService = ragAnswerService;
+        this.ragGraphAskService = ragGraphAskService;
         this.ragIngestJobService = ragIngestJobService;
         this.ragFileParser = ragFileParser;
     }
@@ -410,6 +415,30 @@ public class RagController {
         RagAnswerService.AskResult result = ragAnswerService.ask(
                 request.getQuery(), request.getDocKey(), maxResults, minScore);
         log.info("RAG ask response: answerChars={}, sources={}, docKey={}",
+                result.answer() == null ? 0 : result.answer().length(),
+                result.sources().size(), request.getDocKey());
+        return Result.ok(result);
+    }
+
+    /**
+     * Graph 版 RAG 知识库问答：请求参数、返回结构和 {@code POST /api/rag/ask} 完全一致。
+     *
+     * <p>流程使用 Spring AI Alibaba Graph 显式编排：
+     * {@code retrieve -> build_context -> generate -> END}，
+     * 无召回片段或上下文为空时走 {@code refuse} 分支返回固定拒答文案。
+     * 当前是单次无状态问答，不启用 checkpoint，不读写 Redis 会话记忆，也不写 MySQL 聊天记录。
+     */
+    @PostMapping("/ask/graph")
+    public Result<RagAnswerService.AskResult> askGraph(@Valid @RequestBody RagAskRequest request) {
+        int maxResults = request.getMaxResults() == null ? 5 : request.getMaxResults();
+        double minScore = request.getMinScore() == null ? 0.5 : request.getMinScore();
+        log.info("RAG graph ask request: queryChars={}, maxResults={}, minScore={}, docKey={}",
+                request.getQuery() == null ? 0 : request.getQuery().length(),
+                maxResults, minScore, request.getDocKey());
+
+        RagAnswerService.AskResult result = ragGraphAskService.ask(
+                request.getQuery(), request.getDocKey(), maxResults, minScore);
+        log.info("RAG graph ask response: answerChars={}, sources={}, docKey={}",
                 result.answer() == null ? 0 : result.answer().length(),
                 result.sources().size(), request.getDocKey());
         return Result.ok(result);

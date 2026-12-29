@@ -1688,7 +1688,68 @@ public class RagService {
     public List<SearchHit> search(String query, int maxResults, double minScore, String docKey) {
         long startNanos = System.nanoTime();
 
-        // 1. 参数校验：不合法直接 400，不要进入模型和数据库查询
+        // 第 1 步：参数校验 + 查询当前 ACTIVE 文档（公共准备逻辑）
+        SearchPreparation preparation = prepareSearch(query, docKey, maxResults, minScore);
+        if (preparation.activeVersionByDocKey().isEmpty()) {
+            log.info("RAG 检索跳过: 没有可检索的 ACTIVE 文档, docKey={}, 原始问题长度={}",
+                    preparation.normalizedDocKey(), preparation.normalizedQuery().length());
+            return List.of();
+        }
+
+        // 第 2 步：查询改写（普通检索接口在 RagService 内部完成；Graph 接口在 rewrite 节点完成）
+        RagQueryRewriter.RewriteResult rewriteResult =
+                ragQueryRewriter.rewrite(preparation.normalizedQuery(), preparation.normalizedDocKey());
+        String retrievalQuery = rewriteResult.effectiveQuery();
+        log.info("RAG 检索使用查询改写结果: docKey={}, 原始问题长度={}, 检索查询长度={}, 策略={}, 是否回退={}",
+                preparation.normalizedDocKey(), preparation.normalizedQuery().length(), retrievalQuery.length(),
+                rewriteResult.strategyLabel(), rewriteResult.fallback());
+
+        // 第 3 步：问题向量化 + pgvector 余弦检索 + ACTIVE 版本过滤 + 结果映射
+        return executeSearch(preparation, retrievalQuery, rewriteResult.strategyLabel(),
+                rewriteResult.fallback(), maxResults, minScore, startNanos);
+    }
+
+    /**
+     * Graph 编排专用检索入口：查询改写已经在 Graph 的 rewrite 节点完成，这里只做
+     * 参数校验、ACTIVE 文档查询、问题向量化、pgvector 余弦检索和结果映射，避免重复改写。
+     *
+     * <p>Graph 节点里能看到“查询改写”和“向量检索”分开的代码入口：
+     * <ul>
+     *   <li>rewrite 节点：{@link RagQueryRewriter#rewrite(String, String)}</li>
+     *   <li>retrieve 节点：本方法（内部调用 embeddingModel.embed + embeddingStore.search）</li>
+     * </ul>
+     */
+    public List<SearchHit> searchWithRewrittenQuery(String query, String rewrittenQuery,
+                                                    int maxResults, double minScore, String docKey) {
+        long startNanos = System.nanoTime();
+
+        // 第 1 步：参数校验 + 查询当前 ACTIVE 文档
+        SearchPreparation preparation = prepareSearch(query, docKey, maxResults, minScore);
+        if (preparation.activeVersionByDocKey().isEmpty()) {
+            log.info("RAG 检索跳过: 没有可检索的 ACTIVE 文档, docKey={}, 原始问题长度={}",
+                    preparation.normalizedDocKey(), preparation.normalizedQuery().length());
+            return List.of();
+        }
+
+        // 第 2 步：使用 Graph rewrite 节点传入的检索查询；为空或超长时回退原始问题
+        String retrievalQuery = rewrittenQuery == null ? "" : rewrittenQuery.trim();
+        if (retrievalQuery.isEmpty() || retrievalQuery.length() > SEARCH_QUERY_MAX_CHARS) {
+            retrievalQuery = preparation.normalizedQuery();
+        }
+        log.info("RAG 检索使用 Graph 查询改写结果: docKey={}, 原始问题长度={}, 检索查询长度={}",
+                preparation.normalizedDocKey(), preparation.normalizedQuery().length(), retrievalQuery.length());
+
+        // 第 3 步：问题向量化 + pgvector 余弦检索 + ACTIVE 版本过滤 + 结果映射
+        return executeSearch(preparation, retrievalQuery, "GRAPH_REWRITE", false,
+                maxResults, minScore, startNanos);
+    }
+
+    /**
+     * 检索公共准备：参数校验 + 查询当前 ACTIVE 文档。
+     * 不包含查询改写和向量检索，便于普通检索与 Graph 检索复用同一套校验/版本过滤逻辑。
+     */
+    private SearchPreparation prepareSearch(String query, String docKey, int maxResults, double minScore) {
+        // 参数校验：不合法直接 400，不要进入模型和数据库查询
         String normalizedQuery = query == null ? null : query.trim();
         if (normalizedQuery == null || normalizedQuery.isEmpty()) {
             throw new BusinessException(400, "query 不能为空");
@@ -1713,7 +1774,7 @@ public class RagService {
             throw new BusinessException(400, "docKey 长度不能超过 128");
         }
 
-        // 2. 查当前 ACTIVE 文档。没有可检索文档就不用浪费一次 embedding 调用
+        // 查当前 ACTIVE 文档。没有可检索文档就不用浪费一次 embedding 调用
         List<RagDocumentEntity> activeDocuments =
                 ragDocumentMapper.selectActiveDocuments(normalizedDocKey);
         Map<String, Integer> activeVersionByDocKey = new HashMap<>();
@@ -1722,24 +1783,24 @@ public class RagService {
                 activeVersionByDocKey.put(document.getDocKey(), document.getActiveVersion());
             }
         }
-        if (activeVersionByDocKey.isEmpty()) {
-            log.info("RAG 检索跳过: 没有可检索的 ACTIVE 文档, docKey={}, 原始问题长度={}",
-                    normalizedDocKey, normalizedQuery.length());
-            return List.of();
-        }
+        return new SearchPreparation(normalizedQuery, normalizedDocKey, activeDocuments, activeVersionByDocKey);
+    }
 
-        // 3. 查询改写：把用户原始问题加工成更适合向量检索的查询；失败时由改写器内部回退原始问题
-        RagQueryRewriter.RewriteResult rewriteResult =
-                ragQueryRewriter.rewrite(normalizedQuery, normalizedDocKey);
-        String retrievalQuery = rewriteResult.effectiveQuery();
-        log.info("RAG 检索使用查询改写结果: docKey={}, 原始问题长度={}, 检索查询长度={}, 策略={}, 是否回退={}",
-                normalizedDocKey, normalizedQuery.length(), retrievalQuery.length(),
-                rewriteResult.strategyLabel(), rewriteResult.fallback());
+    /**
+     * 执行向量检索的公共部分：embedding -> pgvector 余弦检索 -> ACTIVE 版本过滤 -> SearchHit 映射。
+     */
+    private List<SearchHit> executeSearch(SearchPreparation preparation, String retrievalQuery,
+                                          String strategyLabel, boolean fallback,
+                                          int maxResults, double minScore, long startNanos) {
+        String normalizedQuery = preparation.normalizedQuery();
+        String normalizedDocKey = preparation.normalizedDocKey();
+        List<RagDocumentEntity> activeDocuments = preparation.activeDocuments();
+        Map<String, Integer> activeVersionByDocKey = preparation.activeVersionByDocKey();
 
-        // 4. 构造过滤条件：每篇文档的 doc_key + 当前 active_version 必须同时匹配
+        // 构造过滤条件：每篇文档的 doc_key + 当前 active_version 必须同时匹配
         Filter activeVersionFilter = buildActiveVersionFilter(activeDocuments);
 
-        // 5. 问题向量化：必须和入库使用同一个 EmbeddingModel/维度；使用改写后的检索查询
+        // 问题向量化：必须和入库使用同一个 EmbeddingModel/维度；使用改写后的检索查询
         long embedStartNanos = System.nanoTime();
         Embedding queryEmbedding;
         try {
@@ -1765,7 +1826,8 @@ public class RagService {
                 normalizedDocKey, normalizedQuery.length(), retrievalQuery.length(),
                 queryEmbedding.dimension(), (System.nanoTime() - embedStartNanos) / 1_000_000);
 
-        // 6. 调用向量库检索：maxResults / minScore / active_version 过滤一起传
+        // 调用向量库检索：maxResults / minScore / active_version 过滤一起传；
+        // PgVectorEmbeddingStore 底层使用余弦距离 <=>，返回归一化余弦分数 score
         EmbeddingSearchRequest searchRequest = EmbeddingSearchRequest.builder()
                 .queryEmbedding(queryEmbedding)
                 .maxResults(maxResults)
@@ -1784,7 +1846,7 @@ public class RagService {
             throw new BusinessException(500, "向量检索失败", e);
         }
 
-        // 7. 映射结果：过滤掉缺少 metadata 的异常向量，并二次校验版本仍在 ACTIVE 集合
+        // 映射结果：过滤掉缺少 metadata 的异常向量，并二次校验版本仍在 ACTIVE 集合
         List<SearchHit> hits = new ArrayList<>(matches.size());
         for (EmbeddingMatch<TextSegment> match : matches) {
             TextSegment segment = match.embedded();
@@ -1826,10 +1888,17 @@ public class RagService {
                         + "原始问题长度={}, 检索查询长度={}, 改写策略={}, 是否回退={}, "
                         + "命中数={}, 最高分={}, 总耗时={}ms",
                 normalizedDocKey, activeVersionByDocKey.size(), maxResults, minScore,
-                normalizedQuery.length(), retrievalQuery.length(), rewriteResult.strategyLabel(),
-                rewriteResult.fallback(), hits.size(), topScore,
+                normalizedQuery.length(), retrievalQuery.length(), strategyLabel,
+                fallback, hits.size(), topScore,
                 (System.nanoTime() - startNanos) / 1_000_000);
         return hits;
+    }
+
+    /** 检索准备中间结果：参数校验后的查询、docKey、ACTIVE 文档及版本映射。 */
+    private record SearchPreparation(String normalizedQuery,
+                                     String normalizedDocKey,
+                                     List<RagDocumentEntity> activeDocuments,
+                                     Map<String, Integer> activeVersionByDocKey) {
     }
 
     /**
