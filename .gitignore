@@ -40,3 +40,6 @@ build/
 
 ### Application logs ###
 logs/
+
+### RAG eval data (contains personal resume info and local reports) ###
+eval/
