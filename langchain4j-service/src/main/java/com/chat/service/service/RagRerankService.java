@@ -18,6 +18,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * RAG 重排服务：调用 bge-reranker-v2-m3（或同协议的 cross-encoder 重排服务）。
@@ -61,7 +62,10 @@ import java.util.Map;
  *   <li>{@code chat.rag.rerank.model}：传给重排服务的模型名；</li>
  *   <li>{@code chat.rag.rerank.candidate-top-k}：向量召回候选数量（1~20）；</li>
  *   <li>{@code chat.rag.rerank.min-score}：重排分数阈值（0~1，需用评测集校准）；</li>
- *   <li>{@code chat.rag.rerank.timeout}：单次重排请求超时，超时后回退向量结果。</li>
+ *   <li>{@code chat.rag.rerank.timeout}：单次重排请求超时，超时后回退向量结果；</li>
+ *   <li>{@code chat.rag.rerank.max-attempts}：单次重排最大尝试次数（含首次，默认 2；5xx/网络异常会重试）；</li>
+ *   <li>{@code chat.rag.rerank.retry-backoff}：重试退避基数（默认 500ms，第 n 次重试等待 n * base）；</li>
+ *   <li>{@code chat.rag.rerank.rate-limit-cooldown}：触发 429 限流后的冷却时间（默认 20s，冷却期内直接回退向量结果）。</li>
  * </ul>
  */
 @Service
@@ -76,8 +80,13 @@ public class RagRerankService {
     private final int candidateTopK;
     private final double minRerankScore;
     private final Duration timeout;
+    private final int maxAttempts;
+    private final Duration retryBackoff;
+    private final Duration rateLimitCooldown;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
+    /** 429 限流冷却截止时间（System.nanoTime 单调时钟）；0 表示当前不在冷却期。 */
+    private final AtomicLong rateLimitedUntilNanos = new AtomicLong(0L);
 
     public RagRerankService(
             @Value("${chat.rag.rerank.enabled:false}") boolean enabled,
@@ -87,6 +96,9 @@ public class RagRerankService {
             @Value("${chat.rag.rerank.candidate-top-k:20}") int candidateTopK,
             @Value("${chat.rag.rerank.min-score:0.0}") double minRerankScore,
             @Value("${chat.rag.rerank.timeout:3s}") Duration timeout,
+            @Value("${chat.rag.rerank.max-attempts:2}") int maxAttempts,
+            @Value("${chat.rag.rerank.retry-backoff:500ms}") Duration retryBackoff,
+            @Value("${chat.rag.rerank.rate-limit-cooldown:20s}") Duration rateLimitCooldown,
             ObjectMapper objectMapper) {
         if (candidateTopK < 1 || candidateTopK > 20) {
             throw new IllegalArgumentException("chat.rag.rerank.candidate-top-k 必须在 1 到 20 之间");
@@ -97,6 +109,15 @@ public class RagRerankService {
         if (timeout == null || timeout.isZero() || timeout.isNegative()) {
             throw new IllegalArgumentException("chat.rag.rerank.timeout 必须大于 0");
         }
+        if (maxAttempts < 1 || maxAttempts > 5) {
+            throw new IllegalArgumentException("chat.rag.rerank.max-attempts 必须在 1 到 5 之间");
+        }
+        if (retryBackoff == null || retryBackoff.isNegative()) {
+            throw new IllegalArgumentException("chat.rag.rerank.retry-backoff 不能为负数");
+        }
+        if (rateLimitCooldown == null || rateLimitCooldown.isNegative()) {
+            throw new IllegalArgumentException("chat.rag.rerank.rate-limit-cooldown 不能为负数");
+        }
         this.enabled = enabled;
         this.endpoint = endpoint == null ? "" : endpoint.trim();
         this.apiKey = apiKey == null ? "" : apiKey.trim();
@@ -104,12 +125,16 @@ public class RagRerankService {
         this.candidateTopK = candidateTopK;
         this.minRerankScore = minRerankScore;
         this.timeout = timeout;
+        this.maxAttempts = maxAttempts;
+        this.retryBackoff = retryBackoff;
+        this.rateLimitCooldown = rateLimitCooldown;
         this.objectMapper = objectMapper;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(timeout)
                 .build();
-        log.info("RAG 重排配置初始化: enabled={}, model={}, candidateTopK={}, minRerankScore={}, timeoutMs={}, endpointConfigured={}, apiKeyConfigured={}",
+        log.info("RAG 重排配置初始化: enabled={}, model={}, candidateTopK={}, minRerankScore={}, timeoutMs={}, maxAttempts={}, retryBackoffMs={}, rateLimitCooldownMs={}, endpointConfigured={}, apiKeyConfigured={}",
                 enabled, this.model, candidateTopK, minRerankScore, timeout.toMillis(),
+                maxAttempts, retryBackoff.toMillis(), rateLimitCooldown.toMillis(),
                 !this.endpoint.isEmpty(), !this.apiKey.isEmpty());
         if (enabled && !this.endpoint.isEmpty() && this.apiKey.isEmpty()) {
             log.warn("RAG 重排已启用但未配置 api-key，请求可能被重排服务拒绝并回退向量结果；请设置环境变量 EDGEFN_API_KEY");
@@ -154,10 +179,18 @@ public class RagRerankService {
             return new RerankResult(limit(candidates, safeTopK), false, false);
         }
 
+        // 429 限流后进入冷却期：冷却期内直接回退向量排序，避免每个请求都继续打重排服务、持续消耗 QPM 配额
+        long cooldownRemainingMs = rateLimitCooldownRemainingMs();
+        if (cooldownRemainingMs > 0) {
+            log.warn("RAG 重排跳过: 重排服务限流冷却中, remainingCooldownMs={}, candidateCount={}, finalTopK={}, 使用向量排序结果",
+                    cooldownRemainingMs, candidates.size(), safeTopK);
+            return fallback(candidates, safeTopK);
+        }
+
         long startNanos = System.nanoTime();
-        log.info("RAG 重排开始: model={}, candidateCount={}, finalTopK={}, minRerankScore={}, queryChars={}, apiKeyConfigured={}",
+        log.info("RAG 重排开始: model={}, candidateCount={}, finalTopK={}, minRerankScore={}, queryChars={}, apiKeyConfigured={}, maxAttempts={}",
                 model, candidates.size(), safeTopK, minRerankScore,
-                query == null ? 0 : query.length(), !apiKey.isEmpty());
+                query == null ? 0 : query.length(), !apiKey.isEmpty(), maxAttempts);
         try {
             List<String> passages = new ArrayList<>(candidates.size());
             for (RagService.SearchHit hit : candidates) {
@@ -184,13 +217,24 @@ public class RagRerankService {
                 requestBuilder.header("Authorization", "Bearer " + apiKey);
             }
             HttpRequest request = requestBuilder.build();
-            HttpResponse<String> response = httpClient.send(
-                    request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            // 5xx/网络异常按 retry-backoff 退避重试；429 不在这里重试，直接由下面统一进入冷却期
+            HttpResponse<String> response = sendWithRetry(request, candidates.size(), safeTopK);
             long costMs = (System.nanoTime() - startNanos) / 1_000_000;
 
             // 打印重排后的原始响应参数（EdgeFN 通常返回 results[{index, relevance_score}]）
             log.info("RAG 重排响应参数: status={}, costMs={}, responseBody={}",
                     response.statusCode(), costMs, response.body());
+
+            if (response.statusCode() == 429) {
+                long cooldownMs = resolveRateLimitCooldownMs(response);
+                if (cooldownMs > 0) {
+                    // 用 Monotonic 时钟记录冷却截止时间；后续请求在冷却期内直接跳过重排
+                    rateLimitedUntilNanos.set(System.nanoTime() + cooldownMs * 1_000_000L);
+                }
+                log.warn("RAG 重排触发限流: status=429, candidateCount={}, costMs={}, cooldownMs={}, responseBody={}, 回退向量排序结果；后续请求在冷却期内跳过重排",
+                        candidates.size(), costMs, cooldownMs, response.body());
+                return fallback(candidates, safeTopK);
+            }
 
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 log.warn("RAG 重排请求失败: status={}, candidateCount={}, costMs={}, responseBody={}, 回退向量排序结果",
@@ -351,6 +395,83 @@ public class RagRerankService {
         }
         log.info("RAG 重排分数检测到非 0~1 范围，已按 sigmoid 归一化: count={}", scores.size());
         return normalized;
+    }
+
+    /**
+     * 发送重排 HTTP 请求：5xx 和网络 IO 异常按 {@code retry-backoff} 退避重试；
+     * 4xx（包括 429）立即返回响应，由上层决定是否进入限流冷却或回退。
+     */
+    private HttpResponse<String> sendWithRetry(HttpRequest request, int candidateCount, int safeTopK) throws Exception {
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            HttpResponse<String> response;
+            try {
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw e;
+            } catch (Exception e) {
+                if (attempt >= maxAttempts) {
+                    throw e;
+                }
+                log.warn("RAG 重排网络异常，准备重试: attempt={}/{}, candidateCount={}, finalTopK={}, 异常类型={}, 异常信息={}",
+                        attempt, maxAttempts, candidateCount, safeTopK,
+                        e.getClass().getSimpleName(), e.getMessage());
+                sleepBackoff(attempt);
+                continue;
+            }
+            int status = response.statusCode();
+            if (status >= 500 && attempt < maxAttempts) {
+                log.warn("RAG 重排服务端异常，准备重试: status={}, attempt={}/{}, candidateCount={}, finalTopK={}, responseBody={}",
+                        status, attempt, maxAttempts, candidateCount, safeTopK, response.body());
+                sleepBackoff(attempt);
+                continue;
+            }
+            return response;
+        }
+        throw new IllegalStateException("重排请求达到最大尝试次数仍未返回结果");
+    }
+
+    /**
+     * 解析 429 冷却时间：优先使用服务端 Retry-After（秒），并与本地配置的冷却时间取较大值；
+     * 两者都为 0 时不进入冷却期（仅本次请求回退）。
+     */
+    private long resolveRateLimitCooldownMs(HttpResponse<String> response) {
+        long configuredMs = rateLimitCooldown.toMillis();
+        long headerMs = 0L;
+        java.util.Optional<String> retryAfter = response.headers().firstValue("Retry-After");
+        if (retryAfter.isPresent()) {
+            try {
+                long seconds = Long.parseLong(retryAfter.get().trim());
+                if (seconds > 0) {
+                    headerMs = seconds * 1000L;
+                }
+            } catch (NumberFormatException ignored) {
+                // Retry-After 也可能是 HTTP-date；当前只支持秒数，解析失败时使用本地配置
+            }
+        }
+        return Math.max(configuredMs, headerMs);
+    }
+
+    private long rateLimitCooldownRemainingMs() {
+        long untilNanos = rateLimitedUntilNanos.get();
+        long nowNanos = System.nanoTime();
+        if (untilNanos == 0L || untilNanos <= nowNanos) {
+            return 0L;
+        }
+        return (untilNanos - nowNanos) / 1_000_000L;
+    }
+
+    private void sleepBackoff(int attempt) {
+        long delayMs = retryBackoff.toMillis() * Math.max(1, attempt);
+        if (delayMs <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(delayMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("重排重试等待被中断", e);
+        }
     }
 
     private RerankResult fallback(List<RagService.SearchHit> candidates, int topK) {

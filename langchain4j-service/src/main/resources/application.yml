@@ -120,6 +120,27 @@ chat:
       touch-interval: 1h
       # 每轮定时清理最多删除多少条，避免单次删除事务过大
       cleanup-batch-size: 1000
+    # RAG 检索阶段配置：向量召回阈值、候选多样性、混合检索
+    retrieval:
+      # 向量召回最低归一化余弦分；-1 表示沿用每次请求的 minScore。
+      # 调低只影响“重排前的候选召回”，最终仍由重排阈值和 TopK 控制，用于扩大候选池。
+      candidate-min-score: -1
+      # 全局检索时每个 docKey 最多保留的候选数；0 表示不限制。
+      # 仅 docKey 为空时生效，限定文档检索不裁剪；限制的是重排候选池，不是最终 TopK。
+      max-candidates-per-doc: 0
+      # 混合检索：向量检索 + 关键词检索，使用 RRF 融合候选后再交给 rerank
+      hybrid:
+        enabled: false
+        # 关键词召回最多保留多少候选
+        keyword-candidate-top-k: 20
+        # 关键词 SQL 最多取回多少行，再在 Java 侧打分取 topK
+        keyword-pool-limit: 200
+        # 从查询里最多提取多少个关键词（英文词 + 中文 bigram）
+        max-keyword-terms: 16
+        # RRF 融合常数：score = weight / (rrf-k + rank)
+        rrf-k: 60
+        vector-weight: 1.0
+        keyword-weight: 1.0
     # RAG 重排（bge-reranker-v2-m3）：向量召回候选后再精排
     rerank:
       # 是否启用重排；false 时 Graph 直接使用向量检索结果
@@ -136,6 +157,12 @@ chat:
       min-score: 0.0
       # 单次重排请求超时；超时/失败回退向量排序结果
       timeout: 3s
+      # 单次重排最大尝试次数（含首次；5xx/网络异常按 retry-backoff 退避重试，429 直接进入冷却）
+      max-attempts: 2
+      # 重试退避基数：第 n 次重试等待 n * retry-backoff
+      retry-backoff: 500ms
+      # 429 限流冷却时间；冷却期内后续请求直接回退向量排序，避免继续消耗 QPM 配额
+      rate-limit-cooldown: 20s
     # RAG 检索查询改写：embedding 前把用户问题加工成更适合向量检索的查询
     query-rewrite:
       # 查询改写总开关；关闭后直接使用原始问题检索，保持旧行为

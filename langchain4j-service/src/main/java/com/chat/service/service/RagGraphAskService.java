@@ -17,10 +17,12 @@ import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -88,18 +90,33 @@ public class RagGraphAskService {
     private final RagQueryRewriter ragQueryRewriter;
     private final ChatModel chatModel;
     private final RagRerankService ragRerankService;
+    /** 向量召回阈值：-1 表示沿用请求 minScore；可单独调低以扩大重排候选池 */
+    private final double candidateMinScore;
+    /** 全局检索时每个 docKey 最多保留的候选片段数；0 表示不限制 */
+    private final int maxCandidatesPerDoc;
     private final CompiledGraph graph;
 
     public RagGraphAskService(RagService ragService,
                               RagAnswerService ragAnswerService,
                               RagQueryRewriter ragQueryRewriter,
                               ChatModel chatModel,
-                              RagRerankService ragRerankService) {
+                              RagRerankService ragRerankService,
+                              @Value("${chat.rag.retrieval.candidate-min-score:-1}") double candidateMinScore,
+                              @Value("${chat.rag.retrieval.max-candidates-per-doc:0}") int maxCandidatesPerDoc) {
+        if (candidateMinScore != -1.0
+                && (Double.isNaN(candidateMinScore) || candidateMinScore < 0.0 || candidateMinScore > 1.0)) {
+            throw new IllegalArgumentException("chat.rag.retrieval.candidate-min-score 必须在 0 到 1 之间，或 -1 表示沿用请求 minScore");
+        }
+        if (maxCandidatesPerDoc < 0) {
+            throw new IllegalArgumentException("chat.rag.retrieval.max-candidates-per-doc 不能为负数");
+        }
         this.ragService = ragService;
         this.ragAnswerService = ragAnswerService;
         this.ragQueryRewriter = ragQueryRewriter;
         this.chatModel = chatModel;
         this.ragRerankService = ragRerankService;
+        this.candidateMinScore = candidateMinScore;
+        this.maxCandidatesPerDoc = maxCandidatesPerDoc;
         this.graph = buildGraph();
     }
 
@@ -285,7 +302,9 @@ public class RagGraphAskService {
         String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
         String retrievalQuery = state.value(KEY_RETRIEVAL_QUERY, String.class).orElse(null);
         int finalMaxResults = state.value(KEY_MAX_RESULTS, Integer.class).orElse(5);
-        double minScore = state.value(KEY_MIN_SCORE, Double.class).orElse(0.5);
+        double requestMinScore = state.value(KEY_MIN_SCORE, Double.class).orElse(0.5);
+        // 召回阈值和重排阈值解耦：candidate-min-score >= 0 时专门控制向量召回；-1 时沿用请求 minScore
+        double recallMinScore = candidateMinScore >= 0.0 ? candidateMinScore : requestMinScore;
 
         // 重排启用时多召回一些候选（默认 20），否则只召回最终需要的数量；
         // Math.max 保证候选数不少于最终需要的 maxResults。
@@ -293,22 +312,83 @@ public class RagGraphAskService {
                 ? Math.max(finalMaxResults, ragRerankService.candidateTopK())
                 : finalMaxResults;
 
-        log.info("RAG Graph 第2步-向量检索开始: docKey={}, 检索查询长度={}, 最终TopK={}, 向量召回候选数={}, minScore={}, 重排启用={}",
+        log.info("RAG Graph 第2步-向量检索开始: docKey={}, 检索查询长度={}, 最终TopK={}, 向量召回候选数={}, 请求minScore={}, 实际召回minScore={}, 重排启用={}",
                 docKey, retrievalQuery == null ? 0 : retrievalQuery.length(),
-                finalMaxResults, candidateTopK, minScore, ragRerankService.isActive());
+                finalMaxResults, candidateTopK, requestMinScore, recallMinScore, ragRerankService.isActive());
 
         // 这里不调用 ragService.search(...)，因为那会再次执行查询改写；
         // 使用 searchWithRewrittenQuery 直接复用 rewrite 节点产出的 retrievalQuery。
         List<RagService.SearchHit> hits = ragService.searchWithRewrittenQuery(
-                query, retrievalQuery, candidateTopK, minScore, docKey);
-        double topScore = hits.isEmpty() ? 0.0 : hits.get(0).score();
-        log.info("RAG Graph 第2步-向量检索完成: docKey={}, 候选数={}, 最高向量分={}",
-                docKey, hits.size(), topScore);
+                query, retrievalQuery, candidateTopK, recallMinScore, docKey);
+        int rawHitCount = hits.size();
+        // 不同 docKey 可能包含完全相同的切片（如重名/测试文档），先去重再重排，避免重复片段占用候选和上下文名额
+        List<RagService.SearchHit> uniqueHits = dedupeHitsByChunkHash(hits, docKey);
+        // 全局检索时可按文档限制候选占比，避免单篇文档/测试文档占满重排候选池
+        List<RagService.SearchHit> diversifiedHits = applyCandidateDiversity(uniqueHits, docKey);
+        double topScore = diversifiedHits.stream()
+                .mapToDouble(RagService.SearchHit::score)
+                .max()
+                .orElse(0.0);
+        log.info("RAG Graph 第2步-向量检索完成: docKey={}, 候选数={}, 去重前候选数={}, 最高向量分={}",
+                docKey, diversifiedHits.size(), rawHitCount, topScore);
 
         Map<String, Object> updates = new HashMap<>();
         // 先存到 candidateHits，供 rerank 节点读取；最终片段由 rerank 节点写入 KEY_HITS
-        updates.put(KEY_CANDIDATE_HITS, hits);
+        updates.put(KEY_CANDIDATE_HITS, diversifiedHits);
         return updates;
+    }
+
+    /**
+     * 全局检索的候选多样性控制：docKey 为空且配置了 max-candidates-per-doc > 0 时，
+     * 按当前顺序保留每个 docKey 的前 N 个候选，避免测试文档或单篇长文档占满重排候选池。
+     * 限定 docKey 检索时不做裁剪，因为所有候选本来就来自同一篇文档。
+     */
+    private List<RagService.SearchHit> applyCandidateDiversity(List<RagService.SearchHit> hits, String docKey) {
+        if (hits.size() <= 1 || maxCandidatesPerDoc <= 0 || docKey != null) {
+            return hits;
+        }
+        Map<String, Integer> keptPerDoc = new HashMap<>();
+        List<RagService.SearchHit> kept = new ArrayList<>(hits.size());
+        for (RagService.SearchHit hit : hits) {
+            String key = hit.docKey() == null ? "" : hit.docKey();
+            int count = keptPerDoc.getOrDefault(key, 0);
+            if (count >= maxCandidatesPerDoc) {
+                continue;
+            }
+            keptPerDoc.put(key, count + 1);
+            kept.add(hit);
+        }
+        if (kept.size() == hits.size()) {
+            return hits;
+        }
+        log.info("RAG Graph 第2步-文档多样性裁剪: docKey=null, 每文档上限={}, 裁剪前={}, 裁剪后={}, 移除={}",
+                maxCandidatesPerDoc, hits.size(), kept.size(), hits.size() - kept.size());
+        return kept;
+    }
+
+    /**
+     * 按 chunkHash 对候选片段去重，保留首次出现（向量分最高）的片段。
+     * 如果 chunkHash 缺失，则退化为 docKey + version + chunkIndex 作为唯一键。
+     * 去重只影响候选用量，不修改切片文本和分数。
+     */
+    private List<RagService.SearchHit> dedupeHitsByChunkHash(List<RagService.SearchHit> hits, String docKey) {
+        if (hits == null || hits.size() <= 1) {
+            return hits == null ? List.of() : hits;
+        }
+        LinkedHashMap<String, RagService.SearchHit> uniqueByKey = new LinkedHashMap<>();
+        for (RagService.SearchHit hit : hits) {
+            String chunkHash = hit.chunkHash();
+            String key = (chunkHash != null && !chunkHash.isBlank())
+                    ? "hash:" + chunkHash
+                    : "id:" + hit.docKey() + ":" + hit.version() + ":" + hit.chunkIndex();
+            uniqueByKey.putIfAbsent(key, hit);
+        }
+        if (uniqueByKey.size() == hits.size()) {
+            return hits;
+        }
+        log.info("RAG Graph 第2步-向量候选去重: docKey={}, 去重前={}, 去重后={}, 移除重复={}",
+                docKey, hits.size(), uniqueByKey.size(), hits.size() - uniqueByKey.size());
+        return new ArrayList<>(uniqueByKey.values());
     }
 
     /**
@@ -500,7 +580,9 @@ public class RagGraphAskService {
                     asInt(map.get("chunkIndex")),
                     asString(map.get("chunkHash")),
                     asString(map.get("headingPath")),
-                    asNullableDouble(map.get("rerankScore")));
+                    asNullableDouble(map.get("rerankScore")),
+                    asNullableDouble(map.get("keywordScore")),
+                    asNullableDouble(map.get("hybridScore")));
         }
         log.warn("RAG Graph 状态中无法识别的来源片段类型: {}", item == null ? "null" : item.getClass().getName());
         return null;

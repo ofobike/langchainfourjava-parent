@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import javax.sql.DataSource;
@@ -52,6 +53,15 @@ public class RagConfig {
                 .skipCreateVectorExtension(true)
                 .metadataStorageConfig(ragMetadataStorageConfig)
                 .build();
+    }
+
+    /**
+     * RAG PostgreSQL 专用 JdbcTemplate：混合检索的关键词召回直接查询 rag_embedding，
+     * 必须绑定 ragDataSource，不能使用 Spring Boot 默认（MySQL）数据源。
+     */
+    @Bean("ragJdbcTemplate")
+    public JdbcTemplate ragJdbcTemplate(@Qualifier("ragDataSource") DataSource ragDataSource) {
+        return new JdbcTemplate(ragDataSource);
     }
 
     /**
