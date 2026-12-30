@@ -23,6 +23,7 @@ import dev.langchain4j.store.embedding.filter.Filter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -45,6 +46,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -54,8 +56,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -161,6 +165,8 @@ public class RagService {
     private final int maxChunks;
     private final Duration cacheTouchInterval;
     private final ThreadPoolTaskExecutor embeddingBatchExecutor;
+    /** 检索并行线程池：混合检索关键词 SQL 与 embedding/向量检索并行执行 */
+    private final ThreadPoolTaskExecutor ragSearchExecutor;
     private final int maxContentChars;
     private final boolean chunkEmbeddingCacheEnabled;
     private final Duration staleTimeout;
@@ -173,6 +179,17 @@ public class RagService {
     private final int hybridRrfK;
     private final double hybridVectorWeight;
     private final double hybridKeywordWeight;
+    /** 关键词命中 heading_path 时的加分权重（相对正文命中 term 数） */
+    private final double hybridHeadingTermWeight;
+    /** 关键词完整短语命中正文/标题时的加分（相对单个 term 命中） */
+    private final double hybridPhraseBoost;
+    /** 查询向量 Redis 缓存开关、TTL、key 前缀；缓存只减少 embedding 调用，不改变检索结果 */
+    private final StringRedisTemplate stringRedisTemplate;
+    private final boolean queryEmbeddingCacheEnabled;
+    private final Duration queryEmbeddingCacheTtl;
+    private final String queryEmbeddingCacheKeyPrefix;
+    /** 查询向量缓存 Redis 异常告警节流：30 秒最多一条 WARN */
+    private final AtomicLong lastQueryCacheWarnNanos = new AtomicLong(0L);
 
     public RagService(RagDocumentMapper ragDocumentMapper,
                       RagDocumentVersionMapper ragDocumentVersionMapper,
@@ -186,6 +203,7 @@ public class RagService {
                       @Qualifier("ragTransactionManager") PlatformTransactionManager ragTransactionManager,
                       @Value("${langchain4j.open-ai.embedding-model.model-name}") String embeddingModelName,
                       @Qualifier("embeddingBatchExecutor") ThreadPoolTaskExecutor embeddingBatchExecutor,
+                      @Qualifier("ragSearchExecutor") ThreadPoolTaskExecutor ragSearchExecutor,
                       @Value("${chat.rag.embedding-dimension}") int embeddingDimension,
                       @Value("${chat.rag.ingest.embedding-batch-size:10}") int embeddingBatchSize,
                       @Value("${chat.rag.ingest.embedding-batch-max-tokens:3000}") int embeddingBatchMaxTokens,
@@ -205,7 +223,13 @@ public class RagService {
                       @Value("${chat.rag.retrieval.hybrid.max-keyword-terms:16}") int hybridMaxKeywordTerms,
                       @Value("${chat.rag.retrieval.hybrid.rrf-k:60}") int hybridRrfK,
                       @Value("${chat.rag.retrieval.hybrid.vector-weight:1.0}") double hybridVectorWeight,
-                      @Value("${chat.rag.retrieval.hybrid.keyword-weight:1.0}") double hybridKeywordWeight) {
+                      @Value("${chat.rag.retrieval.hybrid.keyword-weight:1.0}") double hybridKeywordWeight,
+                      @Value("${chat.rag.retrieval.hybrid.heading-term-weight:0.5}") double hybridHeadingTermWeight,
+                      @Value("${chat.rag.retrieval.hybrid.phrase-boost:0.5}") double hybridPhraseBoost,
+                      @Value("${chat.rag.retrieval.query-embedding-cache.enabled:true}") boolean queryEmbeddingCacheEnabled,
+                      @Value("${chat.rag.retrieval.query-embedding-cache.ttl:24h}") Duration queryEmbeddingCacheTtl,
+                      @Value("${chat.rag.retrieval.query-embedding-cache.key-prefix:langchain4j:rag:query-embedding:v1:}") String queryEmbeddingCacheKeyPrefix,
+                      StringRedisTemplate stringRedisTemplate) {
         if (staleTimeout == null || staleTimeout.toMillis() <= 0) {
             throw new IllegalArgumentException("chat.rag.ingest.stale-timeout must be positive");
         }
@@ -257,6 +281,18 @@ public class RagService {
                 || hybridVectorWeight + hybridKeywordWeight <= 0.0) {
             throw new IllegalArgumentException("chat.rag.retrieval.hybrid vector-weight/keyword-weight 必须非负且不能同时为 0");
         }
+        if (hybridHeadingTermWeight < 0.0 || hybridHeadingTermWeight > 2.0) {
+            throw new IllegalArgumentException("chat.rag.retrieval.hybrid.heading-term-weight 必须在 0 到 2 之间");
+        }
+        if (hybridPhraseBoost < 0.0 || hybridPhraseBoost > 2.0) {
+            throw new IllegalArgumentException("chat.rag.retrieval.hybrid.phrase-boost 必须在 0 到 2 之间");
+        }
+        if (queryEmbeddingCacheTtl == null || queryEmbeddingCacheTtl.isZero() || queryEmbeddingCacheTtl.isNegative()) {
+            throw new IllegalArgumentException("chat.rag.retrieval.query-embedding-cache.ttl 必须大于 0");
+        }
+        if (queryEmbeddingCacheKeyPrefix == null || queryEmbeddingCacheKeyPrefix.isBlank()) {
+            throw new IllegalArgumentException("chat.rag.retrieval.query-embedding-cache.key-prefix 不能为空");
+        }
         this.ragDocumentMapper = ragDocumentMapper;
         this.ragDocumentVersionMapper = ragDocumentVersionMapper;
         this.ragIngestIdempotencyMapper = ragIngestIdempotencyMapper;
@@ -281,6 +317,7 @@ public class RagService {
         this.maxChunks = maxChunks;
         this.cacheTouchInterval = cacheTouchInterval;
         this.embeddingBatchExecutor = embeddingBatchExecutor;
+        this.ragSearchExecutor = ragSearchExecutor;
         this.maxContentChars = maxContentChars;
         this.chunkEmbeddingCacheEnabled = chunkEmbeddingCacheEnabled;
         this.staleTimeout = staleTimeout;
@@ -293,6 +330,16 @@ public class RagService {
         this.hybridRrfK = hybridRrfK;
         this.hybridVectorWeight = hybridVectorWeight;
         this.hybridKeywordWeight = hybridKeywordWeight;
+        this.hybridHeadingTermWeight = hybridHeadingTermWeight;
+        this.hybridPhraseBoost = hybridPhraseBoost;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.queryEmbeddingCacheEnabled = queryEmbeddingCacheEnabled;
+        this.queryEmbeddingCacheTtl = queryEmbeddingCacheTtl;
+        this.queryEmbeddingCacheKeyPrefix = queryEmbeddingCacheKeyPrefix;
+        log.info("RAG 检索配置初始化: hybridEnabled={}, keywordCandidateTopK={}, keywordPoolLimit={}, maxKeywordTerms={}, rrfK={}, vectorWeight={}, keywordWeight={}, headingTermWeight={}, phraseBoost={}, queryEmbeddingCacheEnabled={}, queryEmbeddingCacheTtl={}",
+                hybridEnabled, hybridKeywordCandidateTopK, hybridKeywordPoolLimit, hybridMaxKeywordTerms,
+                hybridRrfK, hybridVectorWeight, hybridKeywordWeight, hybridHeadingTermWeight, hybridPhraseBoost,
+                queryEmbeddingCacheEnabled && stringRedisTemplate != null, queryEmbeddingCacheTtl);
     }
 
     /**
@@ -813,13 +860,14 @@ public class RagService {
      * 检索命中：来源文档 key、版本号、片段文本、相似度分数，
      * 以及用于 chunk 级评测和来源定位的切片序号、内容 hash、章节路径。
      *
-     * @param score        向量检索的归一化余弦分数（0~1）；关键词独有候选没有向量分，记为 0
-     * @param chunkIndex   当前 ACTIVE 版本内的切片序号（0 开始；缺失时为 -1）
-     * @param chunkHash    切片文本的 SHA-256（UTF-8，小写十六进制），用于内容级稳定标识
-     * @param headingPath  切片所属 Markdown 章节路径；无章节时为空字符串
-     * @param rerankScore  重排分数（bge-reranker-v2-m3 输出，0~1）；未经过重排时为 null
-     * @param keywordScore 混合检索关键词命中比例（0~1）；仅向量召回时为 null
-     * @param hybridScore  混合检索 RRF 融合分；未启用混合检索时为 null
+     * @param score           向量检索的归一化余弦分数（0~1）；关键词独有候选没有向量分，使用 keywordScore 填充并由 retrievalSource=keyword 标记
+     * @param chunkIndex      当前 ACTIVE 版本内的切片序号（0 开始；缺失时为 -1）
+     * @param chunkHash       切片文本的 SHA-256（UTF-8，小写十六进制），用于内容级稳定标识
+     * @param headingPath     切片所属 Markdown 章节路径；无章节时为空字符串
+     * @param rerankScore     重排分数（bge-reranker-v2-m3 输出，0~1）；未经过重排时为 null
+     * @param keywordScore    混合检索关键词加权得分（0~1）；仅向量召回时为 null
+     * @param hybridScore     混合检索 RRF 融合分；未启用混合检索时为 null
+     * @param retrievalSource 检索来源通道：vector / keyword / hybrid；未经过混合检索时为 null
      */
     public record SearchHit(
             String docKey,
@@ -831,30 +879,54 @@ public class RagService {
             String headingPath,
             @JsonInclude(JsonInclude.Include.NON_NULL) Double rerankScore,
             @JsonInclude(JsonInclude.Include.NON_NULL) Double keywordScore,
-            @JsonInclude(JsonInclude.Include.NON_NULL) Double hybridScore) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) Double hybridScore,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String retrievalSource) {
 
-        /** 兼容未经过重排/混合检索的普通检索：rerankScore/keywordScore/hybridScore 为空。 */
+        /** 兼容未经过重排/混合检索的普通检索：rerankScore/keywordScore/hybridScore/retrievalSource 为空。 */
         public SearchHit(String docKey, int version, String text, double score,
                          int chunkIndex, String chunkHash, String headingPath) {
-            this(docKey, version, text, score, chunkIndex, chunkHash, headingPath, null, null, null);
+            this(docKey, version, text, score, chunkIndex, chunkHash, headingPath, null, null, null, null);
         }
 
         /** 兼容旧的 8 参数构造：只有重排分。 */
         public SearchHit(String docKey, int version, String text, double score,
                          int chunkIndex, String chunkHash, String headingPath, Double rerankScore) {
-            this(docKey, version, text, score, chunkIndex, chunkHash, headingPath, rerankScore, null, null);
+            this(docKey, version, text, score, chunkIndex, chunkHash, headingPath, rerankScore, null, null, null);
         }
 
-        /** 重排后生成新的 SearchHit：保留向量 score、关键词分和混合分，同时写入 rerankScore。 */
+        /** 兼容 10 参数构造（未带 retrievalSource）。 */
+        public SearchHit(String docKey, int version, String text, double score,
+                         int chunkIndex, String chunkHash, String headingPath,
+                         Double rerankScore, Double keywordScore, Double hybridScore) {
+            this(docKey, version, text, score, chunkIndex, chunkHash, headingPath,
+                    rerankScore, keywordScore, hybridScore, null);
+        }
+
+        /** 重排后生成新的 SearchHit：保留向量 score、关键词分、混合分和来源通道，同时写入 rerankScore。 */
         public SearchHit withRerankScore(double rerankScore) {
             return new SearchHit(docKey, version, text, score, chunkIndex, chunkHash, headingPath,
-                    rerankScore, keywordScore, hybridScore);
+                    rerankScore, keywordScore, hybridScore, retrievalSource);
         }
 
-        /** 混合检索后写入关键词分和 RRF 融合分；keywordScore 为空表示该片段仅来自向量召回。 */
+        /** 混合检索后写入关键词分和 RRF 融合分，retrievalSource 为空时按分数自动推断来源通道。 */
         public SearchHit withHybridScores(Double keywordScore, Double hybridScore) {
+            String source = this.retrievalSource;
+            if (source == null) {
+                if (keywordScore != null && score > 0.0) {
+                    source = "hybrid";
+                } else if (keywordScore != null) {
+                    source = "keyword";
+                } else if (hybridScore != null) {
+                    source = "vector";
+                }
+            }
+            return withHybridScores(keywordScore, hybridScore, source);
+        }
+
+        /** 混合检索后写入关键词分、RRF 融合分和来源通道。 */
+        public SearchHit withHybridScores(Double keywordScore, Double hybridScore, String retrievalSource) {
             return new SearchHit(docKey, version, text, score, chunkIndex, chunkHash, headingPath,
-                    rerankScore, keywordScore, hybridScore);
+                    rerankScore, keywordScore, hybridScore, retrievalSource);
         }
     }
 
@@ -1838,6 +1910,180 @@ public class RagService {
     }
 
     /**
+     * 相邻切片扩展（轻量 context window）：对排序最靠前的锚点片段，补充同 docKey + version 下
+     * chunkIndex ± window 的相邻切片，缓解答案被切分到相邻两个 chunk 时上下文不完整的问题。
+     *
+     * <p>规则：
+     * <ul>
+     *   <li>只对排序最靠前的 maxAnchors 个锚点扩展，避免整篇文档被拉进来；</li>
+     *   <li>相邻片段继承锚点的向量 score 作为展示分，rerankScore 保持 null（未经过重排）；</li>
+     *   <li>按 docKey + version + chunkIndex 去重，原片段全部保留，结果总片段数不超过 maxHits；</li>
+     *   <li>查询失败只记录 WARN 并返回原片段列表，不影响主流程。</li>
+     * </ul>
+     */
+    public List<SearchHit> expandNeighborChunks(List<SearchHit> hits, int window, int maxAnchors, int maxHits) {
+        if (hits == null || hits.isEmpty() || window <= 0 || maxHits <= hits.size()) {
+            return hits == null ? List.of() : hits;
+        }
+        long startNanos = System.nanoTime();
+        int anchorLimit = Math.min(Math.max(1, maxAnchors), hits.size());
+        int neighborBudget = maxHits - hits.size();
+        try {
+            Set<String> existingKeys = new HashSet<>();
+            for (SearchHit hit : hits) {
+                existingKeys.add(neighborKey(hit.docKey(), hit.version(), hit.chunkIndex()));
+            }
+
+            // 先收集所有锚点需要查询的相邻 chunkIndex（按 docKey+version 分组），再统一查库，
+            // 避免每个锚点/每个偏移量单独发 SQL。
+            Map<String, NeighborGroup> groups = new LinkedHashMap<>();
+            Set<String> targetKeys = new LinkedHashSet<>();
+            for (int i = 0; i < anchorLimit; i++) {
+                SearchHit anchor = hits.get(i);
+                if (anchor.chunkIndex() < 0) {
+                    continue;
+                }
+                for (int offset = -window; offset <= window; offset++) {
+                    if (offset == 0) {
+                        continue;
+                    }
+                    int neighborIndex = anchor.chunkIndex() + offset;
+                    if (neighborIndex < 0) {
+                        continue;
+                    }
+                    String targetKey = neighborKey(anchor.docKey(), anchor.version(), neighborIndex);
+                    if (existingKeys.contains(targetKey) || !targetKeys.add(targetKey)) {
+                        continue;
+                    }
+                    String groupKey = (anchor.docKey() == null ? "" : anchor.docKey()) + "|" + anchor.version();
+                    NeighborGroup group = groups.computeIfAbsent(groupKey,
+                            k -> new NeighborGroup(anchor.docKey(), anchor.version(), new LinkedHashSet<>()));
+                    group.chunkIndices().add(neighborIndex);
+                }
+            }
+            if (groups.isEmpty()) {
+                log.debug("RAG 相邻切片扩展跳过: 无可用相邻切片候选, window={}, 锚点数={}, 输入片段数={}",
+                        window, anchorLimit, hits.size());
+                return hits;
+            }
+
+            Map<String, NeighborRow> fetched = fetchNeighborRows(groups);
+
+            // 重建顺序：每个锚点后紧跟其相邻片段（按 chunkIndex 升序），原片段全部保留；
+            // neighborBudget 预留了原片段位置，不会因为插入邻居而丢掉原有 TopK 片段。
+            List<SearchHit> expanded = new ArrayList<>(Math.min(maxHits, hits.size() + fetched.size()));
+            Set<String> addedKeys = new HashSet<>();
+            int addedNeighbors = 0;
+            for (int i = 0; i < hits.size(); i++) {
+                SearchHit anchor = hits.get(i);
+                String anchorKey = neighborKey(anchor.docKey(), anchor.version(), anchor.chunkIndex());
+                if (addedKeys.add(anchorKey)) {
+                    expanded.add(anchor);
+                }
+                if (i >= anchorLimit || anchor.chunkIndex() < 0) {
+                    continue;
+                }
+                for (int offset = -window; offset <= window && addedNeighbors < neighborBudget; offset++) {
+                    if (offset == 0) {
+                        continue;
+                    }
+                    int neighborIndex = anchor.chunkIndex() + offset;
+                    if (neighborIndex < 0) {
+                        continue;
+                    }
+                    String targetKey = neighborKey(anchor.docKey(), anchor.version(), neighborIndex);
+                    if (addedKeys.contains(targetKey)) {
+                        continue;
+                    }
+                    NeighborRow row = fetched.get(targetKey);
+                    if (row == null) {
+                        continue;
+                    }
+                    SearchHit neighborHit = new SearchHit(
+                            row.docKey(), row.version(), row.text(), anchor.score(),
+                            row.chunkIndex(), sha256Hex(row.text()),
+                            row.headingPath() == null ? "" : row.headingPath());
+                    addedKeys.add(targetKey);
+                    expanded.add(neighborHit);
+                    addedNeighbors++;
+                    if (log.isDebugEnabled()) {
+                        log.debug("RAG 相邻切片扩展新增: 锚点序号={}, 锚点docKey={}, 锚点chunkIndex={}, 邻居chunkIndex={}, 继承锚点向量分={}",
+                                i, anchor.docKey(), anchor.chunkIndex(), row.chunkIndex(), anchor.score());
+                    }
+                }
+            }
+            if (addedNeighbors == 0) {
+                log.debug("RAG 相邻切片扩展完成: 无新增相邻切片, window={}, 锚点数={}, 输入片段数={}, 耗时={}ms",
+                        window, anchorLimit, hits.size(), (System.nanoTime() - startNanos) / 1_000_000);
+                return hits;
+            }
+            log.info("RAG 相邻切片扩展完成: window={}, 锚点数={}, 待查邻居数={}, 实际新增={}, 输入片段数={}, 扩展后片段数={}, 耗时={}ms",
+                    window, anchorLimit, targetKeys.size(), addedNeighbors, hits.size(), expanded.size(),
+                    (System.nanoTime() - startNanos) / 1_000_000);
+            return expanded;
+        } catch (RuntimeException e) {
+            log.warn("RAG 相邻切片扩展失败，返回原片段列表: window={}, 锚点数={}, 输入片段数={}, 异常类型={}, 异常信息={}",
+                    window, anchorLimit, hits.size(), e.getClass().getSimpleName(), e.getMessage());
+            return hits;
+        }
+    }
+
+    /**
+     * 按 (docKey, version) 分组查询相邻切片正文；使用 ragJdbcTemplate 绑定 RAG PostgreSQL 数据源，
+     * 走 (doc_key, version, chunk_index) 唯一索引。空文本行忽略。
+     */
+    private Map<String, NeighborRow> fetchNeighborRows(Map<String, NeighborGroup> groups) {
+        Map<String, NeighborRow> fetched = new HashMap<>();
+        for (NeighborGroup group : groups.values()) {
+            StringBuilder placeholders = new StringBuilder();
+            List<Object> params = new ArrayList<>();
+            params.add(group.docKey());
+            params.add(group.version());
+            int i = 0;
+            for (Integer chunkIndex : group.chunkIndices()) {
+                if (i++ > 0) {
+                    placeholders.append(", ");
+                }
+                placeholders.append('?');
+                params.add(chunkIndex);
+            }
+            String sql = "SELECT doc_key, version, chunk_index, text, metadata->>'heading_path' AS heading_path "
+                    + "FROM rag_embedding WHERE doc_key = ? AND version = ? AND chunk_index IN (" + placeholders + ")";
+            List<NeighborRow> rows = ragJdbcTemplate.query(sql, (rs, rowNum) -> {
+                String text = rs.getString("text");
+                if (text == null || text.isBlank()) {
+                    return null;
+                }
+                return new NeighborRow(
+                        rs.getString("doc_key"),
+                        rs.getInt("version"),
+                        rs.getInt("chunk_index"),
+                        text,
+                        rs.getString("heading_path"));
+            }, params.toArray());
+            for (NeighborRow row : rows) {
+                if (row != null) {
+                    fetched.put(neighborKey(row.docKey(), row.version(), row.chunkIndex()), row);
+                }
+            }
+        }
+        return fetched;
+    }
+
+    /** 相邻切片去重键：docKey + version + chunkIndex。 */
+    private static String neighborKey(String docKey, int version, int chunkIndex) {
+        return (docKey == null ? "" : docKey) + "|" + version + "|" + chunkIndex;
+    }
+
+    /** 同一 docKey + version 下待查询的相邻 chunkIndex 集合。 */
+    private record NeighborGroup(String docKey, int version, Set<Integer> chunkIndices) {
+    }
+
+    /** 相邻切片查询结果行。 */
+    private record NeighborRow(String docKey, int version, int chunkIndex, String text, String headingPath) {
+    }
+
+    /**
      * 检索公共准备：参数校验 + 查询当前 ACTIVE 文档。
      * 不包含查询改写和向量检索，便于普通检索与 Graph 检索复用同一套校验/版本过滤逻辑。
      */
@@ -1893,12 +2139,45 @@ public class RagService {
         // 构造过滤条件：每篇文档的 doc_key + 当前 active_version 必须同时匹配
         Filter activeVersionFilter = buildActiveVersionFilter(activeDocuments);
 
-        // 问题向量化：必须和入库使用同一个 EmbeddingModel/维度；使用改写后的检索查询
+        // 混合检索：关键词召回只依赖检索查询 + ACTIVE 版本信息，和问题向量化/向量检索互不依赖。
+        // 先把关键词 SQL 提交到 ragSearchExecutor，与 embedding + pgvector 检索并行执行，融合前再等待结果；
+        // 这样关键词通道的 DB 延迟被 embedding/向量检索耗时覆盖，不再与两路召回串行累加。
+        List<String> hybridKeywordTerms = List.of();
+        CompletableFuture<List<KeywordCandidate>> keywordCandidatesFuture = null;
+        if (hybridEnabled) {
+            // 关键词并集：原始问题保留精确字面 token（工具名/编号/英文缩写），改写查询补充清洗/扩展后的检索词；
+            // LLM 改写可能丢掉原始字面 token，只用 retrievalQuery 提取会让关键词通道漏召回。
+            hybridKeywordTerms = extractKeywordTerms(normalizedQuery, retrievalQuery);
+            if (hybridKeywordTerms.isEmpty()) {
+                log.info("RAG 混合检索跳过关键词召回: 未提取到关键词, docKey={}, 原始问题长度={}, 检索查询长度={}",
+                        normalizedDocKey, normalizedQuery.length(), retrievalQuery.length());
+            } else {
+                List<String> termsForTask = hybridKeywordTerms;
+                String phraseForTask = normalizeKeywordPhrase(normalizedQuery);
+                String traceId = TraceContext.currentTraceId();
+                // 关键词 SQL 在独立线程执行，显式透传 traceId（MDC），保证并行线程日志能和请求日志串联
+                keywordCandidatesFuture = CompletableFuture.supplyAsync(
+                        () -> searchKeywordCandidatesWithTrace(preparation, termsForTask, phraseForTask, traceId, normalizedDocKey),
+                        ragSearchExecutor);
+                log.info("RAG 混合检索关键词召回已提交并行执行: docKey={}, 关键词数={}, 原始问题长度={}, 检索查询长度={}",
+                        normalizedDocKey, hybridKeywordTerms.size(),
+                        normalizedQuery.length(), retrievalQuery.length());
+                if (log.isDebugEnabled()) {
+                    log.debug("RAG 混合检索关键词并集: docKey={}, 关键词={}",
+                            normalizedDocKey, hybridKeywordTerms);
+                }
+            }
+        }
+
+        // 问题向量化：必须和入库使用同一个 EmbeddingModel/维度；使用改写后的检索查询。
+        // 查询向量缓存命中时直接复用 Redis 中的向量，避免重复调用 embedding 模型（结果与实时计算一致）。
         long embedStartNanos = System.nanoTime();
         Embedding queryEmbedding;
+        boolean embeddingCacheHit = false;
         try {
-            Response<Embedding> response = embeddingModel.embed(retrievalQuery);
-            queryEmbedding = response == null ? null : response.content();
+            QueryEmbeddingResult embeddingResult = embedQueryWithCache(retrievalQuery, normalizedDocKey);
+            queryEmbedding = embeddingResult.embedding();
+            embeddingCacheHit = embeddingResult.cacheHit();
         } catch (RuntimeException e) {
             log.error("RAG 检索问题向量化失败: docKey={}, 原始问题长度={}, 检索查询长度={}, 活跃文档数={}",
                     normalizedDocKey, normalizedQuery.length(), retrievalQuery.length(),
@@ -1915,9 +2194,9 @@ public class RagService {
                     embeddingDimension, queryEmbedding.dimension());
             throw new BusinessException(500, "向量检索失败: 查询向量维度与向量库不一致");
         }
-        log.info("RAG 检索问题向量化完成: docKey={}, 原始问题长度={}, 检索查询长度={}, 向量维度={}, 耗时={}ms",
+        log.info("RAG 检索问题向量化完成: docKey={}, 原始问题长度={}, 检索查询长度={}, 向量维度={}, 缓存命中={}, 耗时={}ms",
                 normalizedDocKey, normalizedQuery.length(), retrievalQuery.length(),
-                queryEmbedding.dimension(), (System.nanoTime() - embedStartNanos) / 1_000_000);
+                queryEmbedding.dimension(), embeddingCacheHit, (System.nanoTime() - embedStartNanos) / 1_000_000);
 
         // 调用向量库检索：maxResults / minScore / active_version 过滤一起传；
         // PgVectorEmbeddingStore 底层使用余弦距离 <=>，返回归一化余弦分数 score
@@ -1976,18 +2255,22 @@ public class RagService {
                     headingPath == null ? "" : headingPath));
         }
 
-        // 混合检索：向量召回（语义相似） + 关键词召回（精确词/编号/工具名），按 RRF 融合后再交给重排或返回
-        if (hybridEnabled) {
-            hits = fuseHybridResults(hits, preparation, retrievalQuery, maxResults);
+        // 混合检索：向量召回（语义相似） + 关键词召回（精确词/编号/工具名），按 RRF 融合后再交给重排或返回。
+        // 关键词召回已在向量化前并行提交，这里等待并行结果后再融合；
+        // 任务异常/关键词 SQL 失败都已在任务内部降级为空列表，融合步骤会保留纯向量结果。
+        if (hybridEnabled && !hybridKeywordTerms.isEmpty()) {
+            List<KeywordCandidate> keywordCandidates = awaitKeywordCandidates(
+                    keywordCandidatesFuture, normalizedDocKey, hybridKeywordTerms, hits.size());
+            hits = fuseHybridResults(hits, hybridKeywordTerms, keywordCandidates, maxResults);
         }
 
         double topScore = hits.stream().mapToDouble(SearchHit::score).max().orElse(0.0);
         log.info("RAG 检索完成: docKey={}, 活跃文档数={}, maxResults={}, minScore={}, "
                         + "原始问题长度={}, 检索查询长度={}, 改写策略={}, 是否回退={}, "
-                        + "混合检索={}, 命中数={}, 最高分={}, 总耗时={}ms",
+                        + "混合检索={}, 关键词数={}, 命中数={}, 最高分={}, 总耗时={}ms",
                 normalizedDocKey, activeVersionByDocKey.size(), maxResults, minScore,
                 normalizedQuery.length(), retrievalQuery.length(), strategyLabel,
-                fallback, hybridEnabled, hits.size(), topScore,
+                fallback, hybridEnabled, hybridKeywordTerms.size(), hits.size(), topScore,
                 (System.nanoTime() - startNanos) / 1_000_000);
         return hits;
     }
@@ -1998,19 +2281,20 @@ public class RagService {
      * <p>融合公式：score = vectorWeight / (rrfK + 向量排名) + keywordWeight / (rrfK + 关键词排名)。
      * 向量候选保留原始余弦 score；关键词独有候选的 score 记为 0，同时返回 keywordScore/hybridScore，
      * 后续 rerank 会按重排分重新排序。关键词 SQL 失败时记录 WARN 并降级为纯向量结果，不影响检索可用性。
+     *
+     * <p>关键词召回已由 executeSearch 在向量化阶段并行提交，这里只负责等待结果后的融合：
+     * terms 来自「原始问题 + 改写后检索查询」并集，keywordCandidates 由调用方传入。
      */
     private List<SearchHit> fuseHybridResults(List<SearchHit> vectorHits,
-                                             SearchPreparation preparation,
-                                             String retrievalQuery,
+                                             List<String> terms,
+                                             List<KeywordCandidate> keywordCandidates,
                                              int maxResults) {
         long startNanos = System.nanoTime();
-        List<String> terms = extractKeywordTerms(retrievalQuery);
-        if (terms.isEmpty()) {
+        if (terms == null || terms.isEmpty()) {
             log.info("RAG 混合检索跳过: 未提取到关键词, 向量候选数={}", vectorHits.size());
             return vectorHits;
         }
-        List<KeywordCandidate> keywordCandidates = searchKeywordCandidates(preparation, terms);
-        if (keywordCandidates.isEmpty()) {
+        if (keywordCandidates == null || keywordCandidates.isEmpty()) {
             log.info("RAG 混合检索未命中关键词候选，保留向量结果: 向量候选数={}, 关键词数={}",
                     vectorHits.size(), terms.size());
             return vectorHits;
@@ -2056,16 +2340,25 @@ public class RagService {
                 break;
             }
             SearchHit base = entry.vectorHit;
+            String retrievalSource;
             if (base == null) {
                 KeywordCandidate candidate = entry.keywordCandidate;
+                // 关键词独有候选没有向量分：用 keywordScore（0~1）作为对外展示分，并由 retrievalSource=keyword 明确标记，
+                // 避免前端看到 score=0 误解为无关片段；下游 gate/回退过滤也因此有一致的 0~1 置信分。
                 base = new SearchHit(candidate.docKey(), candidate.version(), candidate.text(),
-                        0.0, candidate.chunkIndex(), candidate.chunkHash(),
+                        Math.min(1.0, Math.max(0.0, candidate.keywordScore())),
+                        candidate.chunkIndex(), candidate.chunkHash(),
                         candidate.headingPath() == null ? "" : candidate.headingPath());
+                retrievalSource = "keyword";
                 keywordOnlyOutputCount++;
+            } else if (entry.keywordCandidate != null) {
+                retrievalSource = "hybrid";
+            } else {
+                retrievalSource = "vector";
             }
             Double keywordScore = entry.keywordCandidate == null
                     ? null : entry.keywordCandidate.keywordScore();
-            result.add(base.withHybridScores(keywordScore, entry.hybridScore));
+            result.add(base.withHybridScores(keywordScore, entry.hybridScore, retrievalSource));
         }
 
         log.info("RAG 混合检索融合完成: 关键词数={}, 向量候选数={}, 关键词候选数={}, 融合候选数={}, 输出数={}, 关键词独有输出数={}, 耗时={}ms",
@@ -2075,18 +2368,43 @@ public class RagService {
     }
 
     /**
-     * 从检索查询中提取关键词：英文/数字 token + 中文连续片段的 bigram。
+     * 从「原始问题 + 改写后检索查询」提取关键词并集：英文/数字 token + 中文连续片段 bigram。
+     *
+     * <p>originalQuery 保留用户原始字面 token（工具名、编号、英文缩写等），避免 LLM 查询改写丢失精确词；
+     * rewrittenQuery 补充改写后更适合检索的表述。两段文本的 token 按出现顺序去重，统一受
+     * {@code chat.rag.retrieval.hybrid.max-keyword-terms} 上限约束。
      * 只用于关键词召回，不改变向量召回使用的 retrievalQuery。
      */
-    private List<String> extractKeywordTerms(String query) {
-        if (query == null || query.isBlank()) {
-            return List.of();
+    private List<String> extractKeywordTerms(String originalQuery, String rewrittenQuery) {
+        return extractKeywordTerms(originalQuery, rewrittenQuery, hybridMaxKeywordTerms);
+    }
+
+    /**
+     * 关键词并集提取的可测试入口：先原始问题（保留精确字面 token），再改写后查询，按上限去重。
+     */
+    static List<String> extractKeywordTerms(String originalQuery, String rewrittenQuery, int maxTerms) {
+        LinkedHashSet<String> terms = new LinkedHashSet<>();
+        // 先提取原始问题，保证精确字面 token 在达到上限前优先进入关键词集合
+        collectKeywordTerms(originalQuery, terms, maxTerms);
+        // 再补充改写后查询，直到达到上限；collectKeywordTerms 内部对已存在的 token 自动去重
+        if (terms.size() < maxTerms) {
+            collectKeywordTerms(rewrittenQuery, terms, maxTerms);
+        }
+        return new ArrayList<>(terms);
+    }
+
+    /**
+     * 从单段文本收集关键词到共享集合：英文/数字 token + 中文连续片段 bigram。
+     * 仅向集合加入尚未存在且不命中停用词的 token，达到 hybridMaxKeywordTerms 后停止。
+     */
+    private static void collectKeywordTerms(String query, LinkedHashSet<String> terms, int maxTerms) {
+        if (query == null || query.isBlank() || terms.size() >= maxTerms) {
+            return;
         }
         String normalized = Normalizer.normalize(query, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-        LinkedHashSet<String> terms = new LinkedHashSet<>();
 
         Matcher enMatcher = HYBRID_EN_TERM_PATTERN.matcher(normalized);
-        while (enMatcher.find() && terms.size() < hybridMaxKeywordTerms) {
+        while (enMatcher.find() && terms.size() < maxTerms) {
             String token = enMatcher.group();
             if (!HYBRID_EN_STOPWORDS.contains(token)) {
                 terms.add(token);
@@ -2094,16 +2412,65 @@ public class RagService {
         }
 
         Matcher cjkMatcher = HYBRID_CJK_RUN_PATTERN.matcher(normalized);
-        while (cjkMatcher.find() && terms.size() < hybridMaxKeywordTerms) {
+        while (cjkMatcher.find() && terms.size() < maxTerms) {
             String cleaned = cjkMatcher.group().replaceAll("[的了吗呢么什哪怎]", "");
-            for (int i = 0; i + 1 < cleaned.length() && terms.size() < hybridMaxKeywordTerms; i++) {
+            for (int i = 0; i + 1 < cleaned.length() && terms.size() < maxTerms; i++) {
                 String bigram = cleaned.substring(i, i + 2);
                 if (!HYBRID_CJK_STOP_BIGRAMS.contains(bigram)) {
                     terms.add(bigram);
                 }
             }
         }
-        return new ArrayList<>(terms);
+    }
+
+    /**
+     * 在并行线程中执行关键词 SQL 召回，并透传请求线程的 traceId（MDC），保证关键词召回日志能与请求日志串联。
+     * 任务内部异常不向上抛：记录 WARN 并返回空列表，由融合步骤保留纯向量结果。
+     */
+    private List<KeywordCandidate> searchKeywordCandidatesWithTrace(SearchPreparation preparation,
+                                                                    List<String> terms,
+                                                                    String phrase,
+                                                                    String traceId,
+                                                                    String docKey) {
+        try {
+            if (traceId == null || traceId.isBlank()) {
+                return searchKeywordCandidates(preparation, terms, phrase);
+            }
+            return TraceContext.callWithTraceId(traceId,
+                    () -> searchKeywordCandidates(preparation, terms, phrase));
+        } catch (Exception e) {
+            log.warn("RAG 混合检索关键词召回并行任务异常，降级为纯向量结果: docKey={}, 关键词数={}, 异常类型={}, 异常信息={}",
+                    docKey, terms.size(), e.getClass().getSimpleName(), e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 等待并行关键词召回任务完成；任务异常时降级为空列表，随后融合步骤保留纯向量结果。
+     * 等待耗时打到 DEBUG（混合检索开启时才需要观察并行是否真正重叠）。
+     */
+    private List<KeywordCandidate> awaitKeywordCandidates(CompletableFuture<List<KeywordCandidate>> future,
+                                                          String docKey,
+                                                          List<String> terms,
+                                                          int vectorHitCount) {
+        if (future == null) {
+            return List.of();
+        }
+        long startNanos = System.nanoTime();
+        try {
+            List<KeywordCandidate> candidates = future.join();
+            if (log.isDebugEnabled()) {
+                log.debug("RAG 混合检索等待关键词任务完成: docKey={}, 关键词数={}, 向量候选数={}, 等待耗时={}ms, 关键词候选数={}",
+                        docKey, terms.size(), vectorHitCount,
+                        (System.nanoTime() - startNanos) / 1_000_000,
+                        candidates == null ? 0 : candidates.size());
+            }
+            return candidates == null ? List.of() : candidates;
+        } catch (RuntimeException e) {
+            log.warn("RAG 混合检索等待关键词召回失败，降级为纯向量结果: docKey={}, 关键词数={}, 向量候选数={}, 异常类型={}, 异常信息={}",
+                    docKey, terms.size(), vectorHitCount, e.getClass().getSimpleName(), e.getMessage());
+            return List.of();
+        }
     }
 
     /**
@@ -2111,7 +2478,9 @@ public class RagService {
      * 用 ILIKE 匹配关键词，并按命中关键词数（term_hits）降序取候选。
      * 依赖 V8 迁移创建的 pg_trgm GIN 索引；SQL 异常时降级为纯向量检索。
      */
-    private List<KeywordCandidate> searchKeywordCandidates(SearchPreparation preparation, List<String> terms) {
+    private List<KeywordCandidate> searchKeywordCandidates(SearchPreparation preparation,
+                                                           List<String> terms,
+                                                           String phrase) {
         Map<String, Integer> activeVersionByDocKey = preparation.activeVersionByDocKey();
         if (activeVersionByDocKey.isEmpty() || terms.isEmpty()) {
             return List.of();
@@ -2123,7 +2492,7 @@ public class RagService {
         }
 
         List<Object> params = new ArrayList<>();
-        // SELECT 中的命中数表达式占位符先于 WHERE 参数，参数顺序必须和 SQL 文本一致
+        // SQL 占位符参数顺序必须和文本中 ? 出现顺序一致：先 SELECT 中的 CASE，再 WHERE，再 LIMIT。
         StringBuilder termScoreExpr = new StringBuilder();
         for (int i = 0; i < likePatterns.size(); i++) {
             if (i > 0) {
@@ -2144,57 +2513,149 @@ public class RagService {
             params.add(entry.getKey());
             params.add(entry.getValue());
         }
-
-        StringBuilder likeClause = new StringBuilder();
-        for (int i = 0; i < likePatterns.size(); i++) {
-            if (i > 0) {
-                likeClause.append(" OR ");
-            }
-            likeClause.append("(text ILIKE ? ESCAPE '\\')");
-            params.add(likePatterns.get(i));
-        }
+        // WHERE 使用单个正则匹配一次完成候选过滤，命中 pg_trgm GIN 索引（~* 支持索引），
+        // 避免原来 WHERE 中 N 个 ILIKE 与 SELECT 中 N 个 ILIKE 重复计算；CASE 只在正则命中的行上统计每个 term 命中数。
+        params.add(buildKeywordRegex(terms));
         params.add(hybridKeywordPoolLimit);
 
         String sql = "SELECT doc_key, version, text, metadata->>'index' AS chunk_index, "
                 + "metadata->>'heading_path' AS heading_path, (" + termScoreExpr + ") AS term_hits "
-                + "FROM rag_embedding WHERE (" + activeClause + ") AND (" + likeClause + ") "
+                + "FROM rag_embedding WHERE (" + activeClause + ") AND (text ~* ?) "
                 + "ORDER BY term_hits DESC, length(text) ASC LIMIT ?";
         try {
-            List<KeywordCandidate> rows = ragJdbcTemplate.query(sql, (rs, rowNum) -> {
+            List<KeywordCandidate> pool = ragJdbcTemplate.query(sql, (rs, rowNum) -> {
                 String text = rs.getString("text");
                 if (text == null) {
                     return null;
                 }
                 int chunkIndex = parseKeywordChunkIndex(rs.getString("chunk_index"));
                 int termHits = rs.getInt("term_hits");
-                double keywordScore = Math.min(1.0, (double) termHits / terms.size());
+                String headingPath = rs.getString("heading_path");
+                double keywordScore = scoreKeywordCandidate(
+                        text, headingPath, termHits, terms, phrase,
+                        hybridHeadingTermWeight, hybridPhraseBoost);
                 return new KeywordCandidate(
                         rs.getString("doc_key"),
                         rs.getInt("version"),
                         text,
                         chunkIndex,
                         sha256Hex(text),
-                        rs.getString("heading_path"),
+                        headingPath,
                         keywordScore);
             }, params.toArray());
-            List<KeywordCandidate> candidates = new ArrayList<>();
-            for (KeywordCandidate row : rows) {
-                if (row == null) {
-                    continue;
+
+            List<KeywordCandidate> nonNull = new ArrayList<>(pool.size());
+            for (KeywordCandidate row : pool) {
+                if (row != null) {
+                    nonNull.add(row);
                 }
-                candidates.add(row);
+            }
+            // SQL 的 term_hits 只按正文命中数排序取池；Java 侧再按加权得分（正文 + heading_path + 完整短语）
+            // 重新排序，确保章节标题命中/完整短语命中的片段优先进入关键词候选。
+            nonNull.sort((a, b) -> {
+                int scoreCompare = Double.compare(b.keywordScore(), a.keywordScore());
+                if (scoreCompare != 0) {
+                    return scoreCompare;
+                }
+                int lengthCompare = Integer.compare(
+                        a.text() == null ? 0 : a.text().length(),
+                        b.text() == null ? 0 : b.text().length());
+                if (lengthCompare != 0) {
+                    return lengthCompare;
+                }
+                return Long.compare(a.chunkIndex(), b.chunkIndex());
+            });
+            List<KeywordCandidate> candidates = new ArrayList<>(Math.min(hybridKeywordCandidateTopK, nonNull.size()));
+            for (KeywordCandidate row : nonNull) {
                 if (candidates.size() >= hybridKeywordCandidateTopK) {
                     break;
                 }
+                candidates.add(row);
             }
-            log.info("RAG 混合检索关键词召回完成: 关键词数={}, 召回候选数={}, 耗时={}ms",
-                    terms.size(), candidates.size(), (System.nanoTime() - startNanos) / 1_000_000);
+            log.info("RAG 混合检索关键词召回完成: docKey={}, 关键词数={}, 短语加权={}, 池候选数={}, 输出候选数={}, 耗时={}ms",
+                    preparation.normalizedDocKey(), terms.size(),
+                    phrase != null && !phrase.isBlank(), nonNull.size(), candidates.size(),
+                    (System.nanoTime() - startNanos) / 1_000_000);
+            if (log.isDebugEnabled()) {
+                for (KeywordCandidate candidate : candidates) {
+                    log.debug("RAG 混合检索关键词候选: docKey={}, chunkIndex={}, keywordScore={}, headingPath={}",
+                            candidate.docKey(), candidate.chunkIndex(),
+                            String.format("%.4f", candidate.keywordScore()),
+                            candidate.headingPath());
+                }
+            }
             return candidates;
         } catch (RuntimeException e) {
-            log.warn("RAG 混合检索关键词召回失败，降级为纯向量结果: 关键词数={}, 异常类型={}, 异常信息={}",
-                    terms.size(), e.getClass().getSimpleName(), e.getMessage());
+            log.warn("RAG 混合检索关键词召回失败，降级为纯向量结果: docKey={}, 关键词数={}, 异常类型={}, 异常信息={}",
+                    preparation.normalizedDocKey(), terms.size(), e.getClass().getSimpleName(), e.getMessage());
             return List.of();
         }
+    }
+
+    /**
+     * 关键词候选加权打分：正文命中 term 数（权重 1）+ heading_path 命中 term 数（headingWeight）
+     * + 完整短语命中正文或标题（phraseBoost），最终归一化到 0~1 并截断上限。
+     */
+    static double scoreKeywordCandidate(String text, String headingPath, int bodyTermHits,
+                                        List<String> terms, String phrase,
+                                        double headingWeight, double phraseBoost) {
+        if (terms == null || terms.isEmpty()) {
+            return 0.0;
+        }
+        String normalizedText = normalizeForKeywordMatch(text);
+        String normalizedHeading = normalizeForKeywordMatch(headingPath);
+        int headingHits = 0;
+        for (String term : terms) {
+            if (normalizedHeading.contains(term)) {
+                headingHits++;
+            }
+        }
+        boolean phraseHit = phrase != null && phrase.length() >= 2
+                && (normalizedText.contains(phrase) || normalizedHeading.contains(phrase));
+        double weighted = bodyTermHits + headingWeight * headingHits + (phraseHit ? phraseBoost : 0.0);
+        double normalized = weighted / terms.size();
+        if (normalized > 1.0) {
+            normalized = 1.0;
+        }
+        if (normalized < 0.0) {
+            normalized = 0.0;
+        }
+        return normalized;
+    }
+
+    private static String normalizeForKeywordMatch(String value) {
+        if (value == null || value.isBlank()) {
+            return "";
+        }
+        return Normalizer.normalize(value, Normalizer.Form.NFKC)
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ");
+    }
+
+    /** 完整短语：原始问题做 NFKC + 小写 + 空白折叠，长度 >= 2 时才参与短语加分。 */
+    private static String normalizeKeywordPhrase(String query) {
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        String normalized = normalizeForKeywordMatch(query).trim();
+        return normalized.length() >= 2 ? normalized : null;
+    }
+
+    /** 把关键词转成 PostgreSQL 正则备选表达式；转义正则元字符，避免用户输入破坏正则语法。 */
+    private static String buildKeywordRegex(List<String> terms) {
+        StringBuilder regex = new StringBuilder("(");
+        for (int i = 0; i < terms.size(); i++) {
+            if (i > 0) {
+                regex.append('|');
+            }
+            regex.append(escapeRegex(terms.get(i)));
+        }
+        regex.append(')');
+        return regex.toString();
+    }
+
+    private static String escapeRegex(String value) {
+        return value.replaceAll("([\\\\.^$|?*+()\\[\\]{}])", "\\\\$1");
     }
 
     private int parseKeywordChunkIndex(String raw) {
@@ -2210,6 +2671,112 @@ public class RagService {
 
     private String escapeLike(String term) {
         return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    /**
+     * 查询向量 Redis 缓存：key = 前缀 + embedding 模型 + 维度 + sha256(retrievalQuery)，
+     * value 为逗号分隔的 float 数组。Redis 故障时降级为直接调用 embedding 模型（WARN 节流），不影响检索正确性。
+     */
+    private QueryEmbeddingResult embedQueryWithCache(String retrievalQuery, String docKey) {
+        String cacheKey = queryEmbeddingCacheKeyPrefix + embeddingModelName + ":" + embeddingDimension
+                + ":" + sha256Hex(retrievalQuery);
+        if (queryEmbeddingCacheEnabled && stringRedisTemplate != null) {
+            try {
+                String cached = stringRedisTemplate.opsForValue().get(cacheKey);
+                if (cached != null && !cached.isBlank()) {
+                    Embedding cachedEmbedding = parseCachedEmbedding(cached);
+                    if (cachedEmbedding != null && cachedEmbedding.dimension() == embeddingDimension) {
+                        log.debug("RAG 查询向量缓存命中: docKey={}, key={}", docKey, cacheKey);
+                        return new QueryEmbeddingResult(cachedEmbedding, true);
+                    }
+                    // 维度不一致/内容损坏视为脏缓存，删除后重新计算
+                    stringRedisTemplate.delete(cacheKey);
+                    log.warn("RAG 查询向量缓存内容无效，已清理并重新向量化: docKey={}, key={}", docKey, cacheKey);
+                }
+            } catch (RuntimeException e) {
+                warnQueryCacheFailure("读取", cacheKey, e);
+            }
+        }
+
+        Response<Embedding> response = embeddingModel.embed(retrievalQuery);
+        Embedding embedding = response == null ? null : response.content();
+        if (queryEmbeddingCacheEnabled && stringRedisTemplate != null && embedding != null
+                && embedding.dimension() == embeddingDimension) {
+            try {
+                stringRedisTemplate.opsForValue().set(cacheKey, serializeEmbedding(embedding), queryEmbeddingCacheTtl);
+                log.debug("RAG 查询向量写入缓存: docKey={}, key={}, ttl={}", docKey, cacheKey, queryEmbeddingCacheTtl);
+            } catch (RuntimeException e) {
+                warnQueryCacheFailure("写入", cacheKey, e);
+            }
+        }
+        return new QueryEmbeddingResult(embedding, false);
+    }
+
+    private String serializeEmbedding(Embedding embedding) {
+        float[] vector = embedding.vector();
+        StringBuilder builder = new StringBuilder(vector.length * 10);
+        for (int i = 0; i < vector.length; i++) {
+            if (i > 0) {
+                builder.append(',');
+            }
+            builder.append(Float.toString(vector[i]));
+        }
+        return builder.toString();
+    }
+
+    private Embedding parseCachedEmbedding(String cached) {
+        String[] parts = cached.split(",");
+        float[] vector = new float[parts.length];
+        try {
+            for (int i = 0; i < parts.length; i++) {
+                vector[i] = Float.parseFloat(parts[i].trim());
+                if (!Float.isFinite(vector[i])) {
+                    return null;
+                }
+            }
+            return Embedding.from(vector);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private void warnQueryCacheFailure(String action, String key, RuntimeException e) {
+        long now = System.nanoTime();
+        long last = lastQueryCacheWarnNanos.get();
+        if (now - last >= 30_000_000_000L && lastQueryCacheWarnNanos.compareAndSet(last, now)) {
+            log.warn("RAG 查询向量 Redis 缓存{}失败，降级为实时向量化: key={}, 异常类型={}, 异常信息={}",
+                    action, key, e.getClass().getSimpleName(), e.getMessage());
+        }
+    }
+
+    private record QueryEmbeddingResult(Embedding embedding, boolean cacheHit) {
+    }
+
+    /**
+     * 混合检索开关（供答案缓存指纹判断配置是否变化）。
+     */
+    public boolean isHybridEnabled() {
+        return hybridEnabled;
+    }
+
+    /**
+     * 当前 ACTIVE 版本指纹：按 docKey 查询 rag_document.active_version 后排序拼接并 SHA-256，
+     * 供答案缓存 key 使用；查询失败返回 null（调用方跳过缓存，避免返回过期答案）。
+     */
+    public String activeVersionFingerprint(String docKey) {
+        try {
+            List<RagDocumentEntity> documents = ragDocumentMapper.selectActiveDocuments(docKey);
+            StringBuilder raw = new StringBuilder();
+            documents.stream()
+                    .filter(d -> d.getDocKey() != null && d.getActiveVersion() != null)
+                    .sorted((a, b) -> a.getDocKey().compareTo(b.getDocKey()))
+                    .forEach(d -> raw.append(d.getDocKey()).append(':').append(d.getActiveVersion()).append(';'));
+            return sha256Hex(raw.toString());
+        } catch (RuntimeException e) {
+            log.warn("RAG ACTIVE 版本指纹查询失败: docKey={}, 异常类型={}, 异常信息={}",
+                    docKey, e.getClass().getSimpleName(), e.getMessage());
+            return null;
+        }
     }
 
     private String hybridCandidateKey(String docKey, int version, int chunkIndex, String chunkHash) {

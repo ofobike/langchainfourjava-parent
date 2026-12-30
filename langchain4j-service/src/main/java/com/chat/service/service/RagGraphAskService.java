@@ -10,6 +10,7 @@ import com.alibaba.cloud.ai.graph.action.AsyncEdgeAction;
 import com.alibaba.cloud.ai.graph.action.AsyncNodeAction;
 import com.alibaba.cloud.ai.graph.exception.GraphStateException;
 import com.chat.common.exception.BusinessException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
@@ -18,19 +19,27 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 基于 Spring AI Alibaba Graph 的 RAG 知识库问答服务。
  *
- * <p>这是 {@link RagAnswerService} 的 Graph 编排版本，把 RAG 问答流程显式拆成节点：
+ * <p>这是 RAG 知识库问答的统一实现（/api/rag/ask 与 /api/rag/ask/graph 都走本服务），
+ * 把 RAG 问答流程显式拆成节点，并支持答案缓存、阶段耗时汇总和引用校验：
  * <pre>
  * START
  *   -> rewrite（第1步：RagQueryRewriter 规则清洗 + 可选大模型查询改写）
@@ -70,6 +79,12 @@ public class RagGraphAskService {
     private static final String KEY_CONTEXT_TEXT = "contextText";
     private static final String KEY_INCLUDED_HITS = "includedHits";
     private static final String KEY_ANSWER = "answer";
+    // 各节点写入的阶段耗时（毫秒），ask 结束时汇总成一条结构化日志
+    private static final String KEY_TIMING_REWRITE_MS = "timingRewriteMs";
+    private static final String KEY_TIMING_RETRIEVE_MS = "timingRetrieveMs";
+    private static final String KEY_TIMING_RERANK_MS = "timingRerankMs";
+    private static final String KEY_TIMING_BUILD_CONTEXT_MS = "timingBuildContextMs";
+    private static final String KEY_TIMING_GENERATE_MS = "timingGenerateMs";
 
     // 节点名称
     private static final String NODE_REWRITE = "rewrite";
@@ -94,6 +109,22 @@ public class RagGraphAskService {
     private final double candidateMinScore;
     /** 全局检索时每个 docKey 最多保留的候选片段数；0 表示不限制 */
     private final int maxCandidatesPerDoc;
+    /** 检索级拒答门槛：0 表示关闭；重排成功比较 rerankScore，重排回退比较向量 score */
+    private final double refuseMinScore;
+    /** 相邻切片扩展窗口：0 关闭；1 表示前后各补 1 个切片 */
+    private final int neighborWindow;
+    /** 只对排序最靠前的多少个片段做相邻扩展 */
+    private final int neighborMaxAnchors;
+    /** 相邻扩展后的总片段数上限（含原片段） */
+    private final int neighborMaxHits;
+    /** 答案 Redis 缓存（默认关闭；开启后 key 包含 ACTIVE 版本指纹和全部检索/重排/上下文配置指纹） */
+    private final StringRedisTemplate stringRedisTemplate;
+    private final ObjectMapper objectMapper;
+    private final boolean answerCacheEnabled;
+    private final Duration answerCacheTtl;
+    private final String answerCacheKeyPrefix;
+    /** 答案缓存 Redis 异常告警节流：30 秒最多一条 WARN */
+    private final AtomicLong lastCacheWarnNanos = new AtomicLong(0L);
     private final CompiledGraph graph;
 
     public RagGraphAskService(RagService ragService,
@@ -102,13 +133,40 @@ public class RagGraphAskService {
                               ChatModel chatModel,
                               RagRerankService ragRerankService,
                               @Value("${chat.rag.retrieval.candidate-min-score:-1}") double candidateMinScore,
-                              @Value("${chat.rag.retrieval.max-candidates-per-doc:0}") int maxCandidatesPerDoc) {
+                              @Value("${chat.rag.retrieval.max-candidates-per-doc:0}") int maxCandidatesPerDoc,
+                              @Value("${chat.rag.retrieval.refuse-min-score:0.0}") double refuseMinScore,
+                              @Value("${chat.rag.retrieval.neighbor-window:0}") int neighborWindow,
+                              @Value("${chat.rag.retrieval.neighbor-max-anchors:2}") int neighborMaxAnchors,
+                              @Value("${chat.rag.retrieval.neighbor-max-hits:10}") int neighborMaxHits,
+                              @Value("${chat.rag.answer.cache.enabled:false}") boolean answerCacheEnabled,
+                              @Value("${chat.rag.answer.cache.ttl:10m}") Duration answerCacheTtl,
+                              @Value("${chat.rag.answer.cache.key-prefix:langchain4j:rag:answer:v1:}") String answerCacheKeyPrefix,
+                              StringRedisTemplate stringRedisTemplate,
+                              ObjectMapper objectMapper) {
         if (candidateMinScore != -1.0
                 && (Double.isNaN(candidateMinScore) || candidateMinScore < 0.0 || candidateMinScore > 1.0)) {
             throw new IllegalArgumentException("chat.rag.retrieval.candidate-min-score 必须在 0 到 1 之间，或 -1 表示沿用请求 minScore");
         }
         if (maxCandidatesPerDoc < 0) {
             throw new IllegalArgumentException("chat.rag.retrieval.max-candidates-per-doc 不能为负数");
+        }
+        if (Double.isNaN(refuseMinScore) || refuseMinScore < 0.0 || refuseMinScore > 1.0) {
+            throw new IllegalArgumentException("chat.rag.retrieval.refuse-min-score 必须在 0 到 1 之间，0 表示关闭");
+        }
+        if (neighborWindow < 0 || neighborWindow > 5) {
+            throw new IllegalArgumentException("chat.rag.retrieval.neighbor-window 必须在 0 到 5 之间");
+        }
+        if (neighborMaxAnchors < 1 || neighborMaxAnchors > 10) {
+            throw new IllegalArgumentException("chat.rag.retrieval.neighbor-max-anchors 必须在 1 到 10 之间");
+        }
+        if (neighborMaxHits < 1 || neighborMaxHits > 50) {
+            throw new IllegalArgumentException("chat.rag.retrieval.neighbor-max-hits 必须在 1 到 50 之间");
+        }
+        if (answerCacheTtl == null || answerCacheTtl.isZero() || answerCacheTtl.isNegative()) {
+            throw new IllegalArgumentException("chat.rag.answer.cache.ttl 必须大于 0");
+        }
+        if (answerCacheKeyPrefix == null || answerCacheKeyPrefix.isBlank()) {
+            throw new IllegalArgumentException("chat.rag.answer.cache.key-prefix 不能为空");
         }
         this.ragService = ragService;
         this.ragAnswerService = ragAnswerService;
@@ -117,14 +175,25 @@ public class RagGraphAskService {
         this.ragRerankService = ragRerankService;
         this.candidateMinScore = candidateMinScore;
         this.maxCandidatesPerDoc = maxCandidatesPerDoc;
+        this.refuseMinScore = refuseMinScore;
+        this.neighborWindow = neighborWindow;
+        this.neighborMaxAnchors = neighborMaxAnchors;
+        this.neighborMaxHits = neighborMaxHits;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.objectMapper = objectMapper;
+        this.answerCacheEnabled = answerCacheEnabled && stringRedisTemplate != null;
+        this.answerCacheTtl = answerCacheTtl;
+        this.answerCacheKeyPrefix = answerCacheKeyPrefix;
         this.graph = buildGraph();
+        log.info("RAG Graph 问答配置初始化: candidateMinScore={}, maxCandidatesPerDoc={}, refuseMinScore={}, neighborWindow={}, neighborMaxAnchors={}, neighborMaxHits={}, answerCacheEnabled={}, answerCacheTtl={}",
+                candidateMinScore, maxCandidatesPerDoc, refuseMinScore, neighborWindow,
+                neighborMaxAnchors, neighborMaxHits, this.answerCacheEnabled, answerCacheTtl);
     }
 
     /**
      * 编译 RAG Graph。只在启动时执行一次，后续请求复用同一个 CompiledGraph。
      *
-     * <p>当前流程和 {@link RagAnswerService#ask} 保持一致：检索为空直接拒答；
-     * 上下文预算为空也拒答；有片段时才调用大模型。
+     * <p>检索为空直接拒答；重排/拒答 gate/上下文预算为空也拒答；有片段时才调用大模型。
      */
     private CompiledGraph buildGraph() {
         try {
@@ -203,8 +272,23 @@ public class RagGraphAskService {
      */
     public RagAnswerService.AskResult ask(String query, String docKey, int maxResults, double minScore) {
         long startNanos = System.nanoTime();
-        log.info("RAG Graph 问答开始: docKey={}, queryChars={}, maxResults={}, minScore={}",
-                docKey, query == null ? 0 : query.length(), maxResults, minScore);
+        log.info("RAG Graph 问答开始: docKey={}, queryChars={}, maxResults={}, minScore={}, answerCache={}",
+                docKey, query == null ? 0 : query.length(), maxResults, minScore, answerCacheEnabled);
+
+        // 答案缓存只在开启时生效；key 包含 ACTIVE 版本指纹和检索/重排/上下文配置指纹，文档更新或配置变化自然失效
+        String cacheKey = buildAnswerCacheKey(query, docKey, maxResults, minScore);
+        if (cacheKey != null) {
+            RagAnswerService.AskResult cached = readAnswerCache(cacheKey, docKey);
+            if (cached != null) {
+                long totalMs = (System.nanoTime() - startNanos) / 1_000_000;
+                log.info("RAG Graph 问答完成: docKey={}, sources={}, answerChars={}, totalCostMs={}, cacheHit=true",
+                        docKey, cached.sources().size(), cached.answer() == null ? 0 : cached.answer().length(), totalMs);
+                log.info("RAG Graph 阶段耗时汇总: docKey={}, cacheHit=true, queryChars={}, answerChars={}, sources={}, rewriteMs=0, retrieveMs=0, rerankMs=0, buildContextMs=0, generateMs=0, totalMs={}",
+                        docKey, query == null ? 0 : query.length(),
+                        cached.answer() == null ? 0 : cached.answer().length(), cached.sources().size(), totalMs);
+                return cached;
+            }
+        }
 
         Map<String, Object> input = new HashMap<>();
         input.put(KEY_QUERY, query);
@@ -225,10 +309,24 @@ public class RagGraphAskService {
                 throw new BusinessException(500, "知识库问答失败: Graph 未生成答案");
             }
 
-            log.info("RAG Graph 问答完成: docKey={}, sources={}, answerChars={}, totalCostMs={}",
-                    docKey, sources.size(), answer.length(),
-                    (System.nanoTime() - startNanos) / 1_000_000);
-            return new RagAnswerService.AskResult(answer, List.copyOf(sources));
+            long rewriteMs = readTimingMs(state, KEY_TIMING_REWRITE_MS);
+            long retrieveMs = readTimingMs(state, KEY_TIMING_RETRIEVE_MS);
+            long rerankMs = readTimingMs(state, KEY_TIMING_RERANK_MS);
+            long buildContextMs = readTimingMs(state, KEY_TIMING_BUILD_CONTEXT_MS);
+            long generateMs = readTimingMs(state, KEY_TIMING_GENERATE_MS);
+            long totalMs = (System.nanoTime() - startNanos) / 1_000_000;
+
+            log.info("RAG Graph 问答完成: docKey={}, sources={}, answerChars={}, totalCostMs={}, cacheHit=false",
+                    docKey, sources.size(), answer.length(), totalMs);
+            log.info("RAG Graph 阶段耗时汇总: docKey={}, cacheHit=false, queryChars={}, answerChars={}, sources={}, rewriteMs={}, retrieveMs={}, rerankMs={}, buildContextMs={}, generateMs={}, totalMs={}",
+                    docKey, query == null ? 0 : query.length(), answer.length(), sources.size(),
+                    rewriteMs, retrieveMs, rerankMs, buildContextMs, generateMs, totalMs);
+
+            RagAnswerService.AskResult askResult = new RagAnswerService.AskResult(answer, List.copyOf(sources));
+            if (cacheKey != null) {
+                writeAnswerCache(cacheKey, askResult, docKey);
+            }
+            return askResult;
         } catch (Exception e) {
             // 节点内部可能抛出 BusinessException（参数错误/模型调用失败等），Graph 可能包装一层异常；
             // 这里沿 cause 链找回原始 BusinessException，保持和现有 /api/rag/ask 一致的状态码和错误文案。
@@ -257,6 +355,7 @@ public class RagGraphAskService {
         String query = state.value(KEY_QUERY, String.class).orElse(null);
         String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
 
+        long startNanos = System.nanoTime();
         log.info("RAG Graph 第1步-查询改写开始: docKey={}, 原始问题长度={}",
                 docKey, query == null ? 0 : query.length());
         RagQueryRewriter.RewriteResult rewriteResult = ragQueryRewriter.rewrite(query, docKey);
@@ -269,6 +368,7 @@ public class RagGraphAskService {
         updates.put(KEY_RETRIEVAL_QUERY, retrievalQuery);
         updates.put(KEY_REWRITE_STRATEGY, rewriteResult.strategyLabel());
         updates.put(KEY_REWRITE_FALLBACK, rewriteResult.fallback());
+        updates.put(KEY_TIMING_REWRITE_MS, (System.nanoTime() - startNanos) / 1_000_000);
         return updates;
     }
 
@@ -276,7 +376,9 @@ public class RagGraphAskService {
      * 第 2 步 retrieve 节点：问题向量化 + pgvector 余弦相似度检索。
      *
      * <p>这里调用 {@link RagService#searchWithRewrittenQuery(String, String, int, double, String)}，
-     * 不再重复查询改写；真正的向量化和余弦检索代码在 RagService.executeSearch 中：
+     * 不再重复查询改写；真正的向量化和余弦检索代码在 RagService.executeSearch 中。
+     * 开启混合检索（{@code chat.rag.retrieval.hybrid.enabled=true}）时，会在向量化前并行提交关键词 SQL 召回，
+     * 关键词从「原始问题 + 改写后检索查询」并集提取，融合结果再进入下一步重排：
      * <pre>
      * embeddingModel.embed(retrievalQuery)              // 问题转成 1024 维向量
      * embeddingStore.search(EmbeddingSearchRequest)      // pgvector 余弦距离 <=> 检索
@@ -312,6 +414,7 @@ public class RagGraphAskService {
                 ? Math.max(finalMaxResults, ragRerankService.candidateTopK())
                 : finalMaxResults;
 
+        long startNanos = System.nanoTime();
         log.info("RAG Graph 第2步-向量检索开始: docKey={}, 检索查询长度={}, 最终TopK={}, 向量召回候选数={}, 请求minScore={}, 实际召回minScore={}, 重排启用={}",
                 docKey, retrievalQuery == null ? 0 : retrievalQuery.length(),
                 finalMaxResults, candidateTopK, requestMinScore, recallMinScore, ragRerankService.isActive());
@@ -335,6 +438,7 @@ public class RagGraphAskService {
         Map<String, Object> updates = new HashMap<>();
         // 先存到 candidateHits，供 rerank 节点读取；最终片段由 rerank 节点写入 KEY_HITS
         updates.put(KEY_CANDIDATE_HITS, diversifiedHits);
+        updates.put(KEY_TIMING_RETRIEVE_MS, (System.nanoTime() - startNanos) / 1_000_000);
         return updates;
     }
 
@@ -404,6 +508,8 @@ public class RagGraphAskService {
      *   <li>调用 {@link RagRerankService#rerank(String, List, int)}；</li>
      *   <li>重排成功：按 rerankScore 降序取 finalMaxResults，低于 minRerankScore 的片段被过滤；</li>
      *   <li>重排关闭/失败：回退向量排序结果，保证问答流程不中断；</li>
+     *   <li>检索级拒答 gate：低于 refuse-min-score 的片段丢弃，全部丢弃时走 refuse 节点；</li>
+     *   <li>相邻切片扩展：开启 neighbor-window 时补充锚点相邻 chunk，缓解答案被切散；</li>
      *   <li>把最终片段写入 KEY_HITS，供 build_context 节点拼接上下文。</li>
      * </ol>
      */
@@ -413,6 +519,7 @@ public class RagGraphAskService {
         List<RagService.SearchHit> candidates = getHits(state, KEY_CANDIDATE_HITS);
         int finalMaxResults = state.value(KEY_MAX_RESULTS, Integer.class).orElse(5);
 
+        long startNanos = System.nanoTime();
         log.info("RAG Graph 第3步-重排开始: docKey={}, 向量候选数={}, 最终TopK={}, 重排启用={}, endpointConfigured={}",
                 docKey, candidates.size(), finalMaxResults,
                 ragRerankService.isEnabled(), ragRerankService.isActive());
@@ -421,17 +528,69 @@ public class RagGraphAskService {
         RagRerankService.RerankResult rerankResult =
                 ragRerankService.rerank(query, candidates, finalMaxResults);
         List<RagService.SearchHit> hits = rerankResult.hits();
+
+        // 检索级拒答 gate：低于门槛的片段直接丢弃；全部丢弃后 routeAfterRerank 走 refuse，不调用大模型
+        hits = applyRetrievalGate(hits, docKey);
+        // 相邻切片扩展：补充锚点前后的相邻 chunk，缓解答案被切分到多个片段导致上下文不完整
+        hits = expandNeighbors(hits, docKey, finalMaxResults);
+
         Double topRerankScore = hits.isEmpty() ? null : hits.get(0).rerankScore();
 
-        log.info("RAG Graph 第3步-重排完成: docKey={}, 候选数={}, 保留数={}, 是否实际重排={}, 是否回退={}, 最高重排分={}",
+        log.info("RAG Graph 第3步-重排完成: docKey={}, 候选数={}, 保留数={}, 是否实际重排={}, 是否回退={}, 最高重排分={}, 拒答门槛={}, 相邻窗口={}",
                 docKey, candidates.size(), hits.size(),
                 rerankResult.reranked(), rerankResult.fallback(),
-                topRerankScore == null ? "无" : String.format("%.4f", topRerankScore));
+                topRerankScore == null ? "无" : String.format("%.4f", topRerankScore),
+                refuseMinScore, neighborWindow);
 
         Map<String, Object> updates = new HashMap<>();
         // KEY_HITS 是最终用于上下文拼接和返回 sources 的片段
         updates.put(KEY_HITS, hits);
+        updates.put(KEY_TIMING_RERANK_MS, (System.nanoTime() - startNanos) / 1_000_000);
         return updates;
+    }
+
+    /**
+     * 检索级拒答 gate：按最终相关性分数过滤片段，避免无答案问题仍把低分片段展示为 sources。
+     *
+     * <p>重排成功时片段的 rerankScore 非空，使用 rerankScore 作为置信分；
+     * 重排关闭/失败回退时没有 rerankScore，使用向量余弦 score。
+     * 两套分数量纲不同，阈值需通过评测集分别在重排开/关场景下校准；refuseMinScore=0 表示关闭 gate。
+     */
+    private List<RagService.SearchHit> applyRetrievalGate(List<RagService.SearchHit> hits, String docKey) {
+        if (hits == null || hits.isEmpty() || refuseMinScore <= 0.0) {
+            return hits == null ? List.of() : hits;
+        }
+        List<RagService.SearchHit> kept = new ArrayList<>(hits.size());
+        double topConfidence = 0.0;
+        for (RagService.SearchHit hit : hits) {
+            double confidence = hit.rerankScore() != null ? hit.rerankScore() : hit.score();
+            topConfidence = Math.max(topConfidence, confidence);
+            if (confidence >= refuseMinScore) {
+                kept.add(hit);
+            }
+        }
+        log.info("RAG Graph 检索级拒答 gate: docKey={}, 门槛={}, 输入片段数={}, 保留片段数={}, 最高置信分={}, 是否拒答={}",
+                docKey, refuseMinScore, hits.size(), kept.size(),
+                String.format("%.4f", topConfidence), kept.isEmpty());
+        return kept;
+    }
+
+    /**
+     * 相邻切片扩展：neighbor-window=0 时直接返回原片段；开启后调用 RagService 查询同文档同版本相邻切片，
+     * 扩展后的片段数上限为 max(neighbor-max-hits, 请求 maxResults)，保证原有 TopK 片段不被挤掉。
+     */
+    private List<RagService.SearchHit> expandNeighbors(List<RagService.SearchHit> hits, String docKey, int finalMaxResults) {
+        if (neighborWindow <= 0 || hits == null || hits.isEmpty()) {
+            return hits == null ? List.of() : hits;
+        }
+        int maxHits = Math.max(neighborMaxHits, finalMaxResults);
+        log.info("RAG Graph 第3步-相邻切片扩展开始: docKey={}, window={}, maxAnchors={}, maxHits={}, 输入片段数={}",
+                docKey, neighborWindow, neighborMaxAnchors, maxHits, hits.size());
+        List<RagService.SearchHit> expanded =
+                ragService.expandNeighborChunks(hits, neighborWindow, neighborMaxAnchors, maxHits);
+        log.info("RAG Graph 第3步-相邻切片扩展完成: docKey={}, 输入片段数={}, 扩展后片段数={}, 新增={}",
+                docKey, hits.size(), expanded.size(), expanded.size() - hits.size());
+        return expanded;
     }
 
     /**
@@ -439,6 +598,7 @@ public class RagGraphAskService {
      * 返回的 includedHits 只包含真正放入上下文的来源，和最终 sources 保持一致。
      */
     private Map<String, Object> buildContextNode(OverAllState state) {
+        long startNanos = System.nanoTime();
         List<RagService.SearchHit> hits = getHits(state, KEY_HITS);
         log.info("RAG Graph 第4步-上下文拼接开始: 重排后片段数={}", hits.size());
         RagAnswerService.ContextResult context = ragAnswerService.buildContext(hits);
@@ -449,6 +609,7 @@ public class RagGraphAskService {
         Map<String, Object> updates = new HashMap<>();
         updates.put(KEY_CONTEXT_TEXT, context.text());
         updates.put(KEY_INCLUDED_HITS, context.hits());
+        updates.put(KEY_TIMING_BUILD_CONTEXT_MS, (System.nanoTime() - startNanos) / 1_000_000);
         return updates;
     }
 
@@ -456,12 +617,14 @@ public class RagGraphAskService {
      * 第 5 步 generate 节点：使用原始问题和知识库上下文构造提示词，调用现有 LangChain4j ChatModel。
      */
     private Map<String, Object> generateNode(OverAllState state) {
+        long startNanos = System.nanoTime();
         String query = state.value(KEY_QUERY, String.class).orElse(null);
+        String docKey = normalizeDocKey(state.value(KEY_DOC_KEY, String.class).orElse(null));
         String contextText = state.value(KEY_CONTEXT_TEXT, String.class).orElse("");
         List<RagService.SearchHit> includedHits = getHits(state, KEY_INCLUDED_HITS);
 
-        log.info("RAG Graph 第5步-生成回答开始: 来源数={}, 上下文字符数={}",
-                includedHits.size(), contextText.length());
+        log.info("RAG Graph 第5步-生成回答开始: docKey={}, 来源数={}, 上下文字符数={}",
+                docKey, includedHits.size(), contextText.length());
 
         // 与普通版 RagAnswerService 使用同一套 Prompt 构造逻辑，避免两个接口答案口径不一致
         String userPrompt = ragAnswerService.buildUserPrompt(contextText, query);
@@ -481,19 +644,22 @@ public class RagGraphAskService {
             throw new BusinessException(500, "知识库问答失败: 大模型调用失败", e);
         }
 
-        String answer = response == null || response.aiMessage() == null
+        String rawAnswer = response == null || response.aiMessage() == null
                 ? null : response.aiMessage().text();
-        if (answer == null || answer.isBlank()) {
+        if (rawAnswer == null || rawAnswer.isBlank()) {
             log.error("RAG Graph 大模型返回为空: 来源数={}", includedHits.size());
             throw new BusinessException(500, "知识库问答失败: 大模型返回为空");
         }
+        // 引用校验：移除模型编造的、不在本次上下文来源中的 [docKey#chunkIndex]/[片段N]
+        String answer = ragAnswerService.validateCitations(rawAnswer, includedHits, docKey);
 
-        log.info("RAG Graph 第5步-生成回答完成: 来源数={}, 答案字符数={}, 模型耗时={}ms",
-                includedHits.size(), answer.length(),
+        log.info("RAG Graph 第5步-生成回答完成: docKey={}, 来源数={}, 答案字符数={}, 模型耗时={}ms",
+                docKey, includedHits.size(), answer.length(),
                 (System.nanoTime() - modelStartNanos) / 1_000_000);
 
         Map<String, Object> updates = new HashMap<>();
         updates.put(KEY_ANSWER, answer);
+        updates.put(KEY_TIMING_GENERATE_MS, (System.nanoTime() - startNanos) / 1_000_000);
         return updates;
     }
 
@@ -567,6 +733,90 @@ public class RagGraphAskService {
         return hits;
     }
 
+    private long readTimingMs(OverAllState state, String key) {
+        Object value = state.value(key).orElse(null);
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        return 0L;
+    }
+
+    /**
+     * 答案缓存 key：query + docKey + maxResults + minScore + 检索/重排/上下文/图配置指纹 + 当前 ACTIVE 版本指纹。
+     * 任一配置或文档版本变化都会生成新 key；answerCacheEnabled=false 时返回 null 表示不缓存。
+     */
+    private String buildAnswerCacheKey(String query, String docKey, int maxResults, double minScore) {
+        if (!answerCacheEnabled) {
+            return null;
+        }
+        String activeVersionFingerprint = ragService.activeVersionFingerprint(docKey);
+        if (activeVersionFingerprint == null) {
+            log.debug("RAG Graph 答案缓存跳过: 无法获取 ACTIVE 版本指纹, docKey={}", docKey);
+            return null;
+        }
+        String raw = "q=" + (query == null ? "" : query)
+                + "|doc=" + (docKey == null ? "" : docKey)
+                + "|max=" + maxResults
+                + "|min=" + minScore
+                + "|hybrid=" + ragService.isHybridEnabled()
+                + "|candidateMinScore=" + candidateMinScore
+                + "|maxCandidatesPerDoc=" + maxCandidatesPerDoc
+                + "|refuseMinScore=" + refuseMinScore
+                + "|neighborWindow=" + neighborWindow
+                + "|neighborMaxAnchors=" + neighborMaxAnchors
+                + "|neighborMaxHits=" + neighborMaxHits
+                + "|" + ragRerankService.configFingerprint()
+                + "|" + ragAnswerService.configFingerprint()
+                + "|active=" + activeVersionFingerprint;
+        return answerCacheKeyPrefix + sha256Hex(raw);
+    }
+
+    private RagAnswerService.AskResult readAnswerCache(String cacheKey, String docKey) {
+        try {
+            String json = stringRedisTemplate.opsForValue().get(cacheKey);
+            if (json == null || json.isBlank()) {
+                return null;
+            }
+            return objectMapper.readValue(json, RagAnswerService.AskResult.class);
+        } catch (RuntimeException e) {
+            warnAnswerCacheFailure("读取", docKey, e);
+            return null;
+        } catch (Exception e) {
+            warnAnswerCacheFailure("反序列化", docKey, e);
+            return null;
+        }
+    }
+
+    private void writeAnswerCache(String cacheKey, RagAnswerService.AskResult result, String docKey) {
+        try {
+            String json = objectMapper.writeValueAsString(result);
+            stringRedisTemplate.opsForValue().set(cacheKey, json, answerCacheTtl);
+            log.debug("RAG Graph 答案写入缓存: docKey={}, key={}, ttl={}, payloadChars={}",
+                    docKey, cacheKey, answerCacheTtl, json.length());
+        } catch (RuntimeException | com.fasterxml.jackson.core.JsonProcessingException e) {
+            warnAnswerCacheFailure("写入", docKey, e);
+        }
+    }
+
+    private void warnAnswerCacheFailure(String action, String docKey, Exception e) {
+        long now = System.nanoTime();
+        long last = lastCacheWarnNanos.get();
+        if (now - last >= 30_000_000_000L && lastCacheWarnNanos.compareAndSet(last, now)) {
+            log.warn("RAG Graph 答案缓存{}失败，降级为直接执行 Graph: docKey={}, 异常类型={}, 异常信息={}",
+                    action, docKey, e.getClass().getSimpleName(), e.getMessage());
+        }
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 算法不可用", e);
+        }
+    }
+
     private RagService.SearchHit toSearchHit(Object item) {
         if (item instanceof RagService.SearchHit hit) {
             return hit;
@@ -582,7 +832,8 @@ public class RagGraphAskService {
                     asString(map.get("headingPath")),
                     asNullableDouble(map.get("rerankScore")),
                     asNullableDouble(map.get("keywordScore")),
-                    asNullableDouble(map.get("hybridScore")));
+                    asNullableDouble(map.get("hybridScore")),
+                    asString(map.get("retrievalSource")));
         }
         log.warn("RAG Graph 状态中无法识别的来源片段类型: {}", item == null ? "null" : item.getClass().getName());
         return null;

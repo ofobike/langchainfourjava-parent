@@ -63,6 +63,29 @@ public class RagConfig {
     public JdbcTemplate ragJdbcTemplate(@Qualifier("ragDataSource") DataSource ragDataSource) {
         return new JdbcTemplate(ragDataSource);
     }
+    /**
+     * RAG 检索并行线程池：混合检索时把关键词 SQL 提交到该线程池，与 embedding + 向量检索并行执行，
+     * 避免一次检索请求串行等待两次召回；有界队列 + CallerRunsPolicy 在池满时由请求线程执行，任务不会被丢弃。
+     */
+    @Bean("ragSearchExecutor")
+    public ThreadPoolTaskExecutor ragSearchExecutor(
+            @Value("${chat.rag.retrieval.search-concurrency:4}") int concurrency) {
+        if (concurrency < 1 || concurrency > 16) {
+            throw new IllegalArgumentException(
+                    "chat.rag.retrieval.search-concurrency must be between 1 and 16");
+        }
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(concurrency);
+        executor.setMaxPoolSize(concurrency);
+        executor.setQueueCapacity(64);
+        executor.setThreadNamePrefix("rag-search-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(30);
+        executor.initialize();
+        return executor;
+    }
+
 
     /**
      * Embedding 批次并发线程池：同一文档的多个 embedding 批次并发执行，多个入库任务共享该并发上限，

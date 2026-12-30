@@ -42,8 +42,8 @@ import java.util.List;
  *   <li>{@code GET /api/rag/documents}：分页查询文档列表（可按 docKey/title 关键字过滤）</li>
  *   <li>{@code DELETE /api/rag/documents/{docKey}}：删除文档及其所有版本、向量</li>
  *   <li>{@code POST /api/rag/search}：向量检索，返回当前 ACTIVE 版本的相似片段</li>
- *   <li>{@code POST /api/rag/ask}：召回片段 + 拼接提示词，调用大模型生成知识库回答</li>
- *   <li>{@code POST /api/rag/ask/graph}：与 /ask 行为一致，使用 Spring AI Alibaba Graph 编排回答流程</li>
+ *   <li>{@code POST /api/rag/ask}：使用 Spring AI Alibaba Graph 编排回答流程（检索→重排→上下文→生成→引用校验）</li>
+ *   <li>{@code POST /api/rag/ask/graph}：与 /ask 完全一致，保留的兼容入口</li>
  * </ul>
  * 所有接口日志由 TraceIdFilter 写入 MDC，日志行带 [traceId=...] 可串联同一请求。
  */
@@ -54,18 +54,15 @@ public class RagController {
     private static final Logger log = LoggerFactory.getLogger(RagController.class);
 
     private final RagService ragService;
-    private final RagAnswerService ragAnswerService;
     private final RagGraphAskService ragGraphAskService;
     private final RagIngestJobService ragIngestJobService;
     private final RagFileParser ragFileParser;
 
     public RagController(RagService ragService,
-                         RagAnswerService ragAnswerService,
                          RagGraphAskService ragGraphAskService,
                          RagIngestJobService ragIngestJobService,
                          RagFileParser ragFileParser) {
         this.ragService = ragService;
-        this.ragAnswerService = ragAnswerService;
         this.ragGraphAskService = ragGraphAskService;
         this.ragIngestJobService = ragIngestJobService;
         this.ragFileParser = ragFileParser;
@@ -399,22 +396,24 @@ public class RagController {
      * <p>响应 data 包含：
      * <ul>
      *   <li>{@code answer}：大模型基于召回片段生成的回答</li>
-     *   <li>{@code sources}：实际放入提示词的召回片段（docKey/version/text/score）</li>
+     *   <li>{@code sources}：实际放入提示词的召回片段（docKey/version/text/score/retrievalSource）</li>
      * </ul>
-     * 没有召回片段时返回固定文案“根据当前知识库无法回答该问题”，且不调用大模型。
-     * 该接口是单次无状态问答，不使用 Redis 会话记忆，也不写 MySQL chat_message。
+     * 两个问答接口统一走 {@link RagGraphAskService} 的 Graph 流程：
+     * rewrite → retrieve（含混合检索/并行关键词召回）→ rerank（含回退阈值/相对截断/拒答 gate）
+     * → build_context（字符+token 预算）→ generate（含引用校验），无可用片段时走 refuse 固定文案。
+     * 单次无状态问答，不使用 Redis 会话记忆，也不写 MySQL chat_message；可选答案缓存见 chat.rag.answer.cache。
      */
     @PostMapping("/ask")
     public Result<RagAnswerService.AskResult> ask(@Valid @RequestBody RagAskRequest request) {
         int maxResults = request.getMaxResults() == null ? 5 : request.getMaxResults();
         double minScore = request.getMinScore() == null ? 0.5 : request.getMinScore();
-        log.info("RAG ask request: queryChars={}, maxResults={}, minScore={}, docKey={}",
+        log.info("RAG ask request: queryChars={}, maxResults={}, minScore={}, docKey={}, pipeline=graph",
                 request.getQuery() == null ? 0 : request.getQuery().length(),
                 maxResults, minScore, request.getDocKey());
 
-        RagAnswerService.AskResult result = ragAnswerService.ask(
+        RagAnswerService.AskResult result = ragGraphAskService.ask(
                 request.getQuery(), request.getDocKey(), maxResults, minScore);
-        log.info("RAG ask response: answerChars={}, sources={}, docKey={}",
+        log.info("RAG ask response: answerChars={}, sources={}, docKey={}, pipeline=graph",
                 result.answer() == null ? 0 : result.answer().length(),
                 result.sources().size(), request.getDocKey());
         return Result.ok(result);
@@ -423,10 +422,7 @@ public class RagController {
     /**
      * Graph 版 RAG 知识库问答：请求参数、返回结构和 {@code POST /api/rag/ask} 完全一致。
      *
-     * <p>流程使用 Spring AI Alibaba Graph 显式编排：
-     * {@code rewrite -> retrieve -> rerank -> build_context -> generate -> END}，
-     * 无召回片段、重排后无片段或上下文为空时走 {@code refuse} 分支返回固定拒答文案。
-     * 当前是单次无状态问答，不启用 checkpoint，不读写 Redis 会话记忆，也不写 MySQL 聊天记录。
+     * <p>与 {@code POST /api/rag/ask} 共用同一个 Graph 流水线和配置，保留此路径兼容旧调用方。
      */
     @PostMapping("/ask/graph")
     public Result<RagAnswerService.AskResult> askGraph(@Valid @RequestBody RagAskRequest request) {

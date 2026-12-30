@@ -128,6 +128,17 @@ chat:
       # 全局检索时每个 docKey 最多保留的候选数；0 表示不限制。
       # 仅 docKey 为空时生效，限定文档检索不裁剪；限制的是重排候选池，不是最终 TopK。
       max-candidates-per-doc: 0
+      # 混合检索时关键词 SQL 与 embedding/向量检索并行执行的线程数（有界队列，池满回退请求线程执行）
+      search-concurrency: 4
+      # 检索级拒答门槛（0~1；0 表示关闭）：重排成功时比较 top rerankScore，重排回退时比较 top 向量分；
+      # 低于门槛的片段被丢弃，全部丢弃时 Graph 走 refuse 节点不调用大模型（阈值需用评测集校准）
+      refuse-min-score: 0.0
+      # 相邻切片扩展：0 关闭；1 表示对排序靠前的锚点补充同文档同版本前后各 1 个相邻切片
+      neighbor-window: 0
+      # 相邻扩展只作用于排序最靠前的多少个片段
+      neighbor-max-anchors: 2
+      # 扩展后总片段数上限（含原片段，且不小于请求 maxResults）
+      neighbor-max-hits: 10
       # 混合检索：向量检索 + 关键词检索，使用 RRF 融合候选后再交给 rerank
       hybrid:
         enabled: false
@@ -141,6 +152,15 @@ chat:
         rrf-k: 60
         vector-weight: 1.0
         keyword-weight: 1.0
+        # 关键词候选加权：heading_path 命中单个 term 的加分权重
+        heading-term-weight: 0.5
+        # 关键词候选加权：完整短语命中正文/标题的加分（相对单个 term 命中）
+        phrase-boost: 0.5
+      # 查询向量 Redis 缓存：同一标准化检索查询 + 模型 + 维度命中则复用向量，避免重复调用 embedding 模型
+      query-embedding-cache:
+        enabled: true
+        ttl: 24h
+        key-prefix: "langchain4j:rag:query-embedding:v1:"
     # RAG 重排（bge-reranker-v2-m3）：向量召回候选后再精排
     rerank:
       # 是否启用重排；false 时 Graph 直接使用向量检索结果
@@ -155,6 +175,10 @@ chat:
       candidate-top-k: 20
       # 重排分数过滤阈值（0~1，需用评测集校准；0 表示不过滤）
       min-score: 0.0
+      # 重排失败/限流冷却回退时按向量召回分过滤的最低分（0~1；0 表示不过滤，沿用检索阶段 minScore）
+      fallback-min-score: 0.0
+      # 相对分截断比例（0~1；0 表示关闭）：重排后低于 top1 重排分 * 该比例的片段直接丢弃；建议评测后设 0.1~0.2
+      relative-cutoff-ratio: 0.0
       # 单次重排请求超时；超时/失败回退向量排序结果
       timeout: 3s
       # 单次重排最大尝试次数（含首次；5xx/网络异常按 retry-backoff 退避重试，429 直接进入冷却）
@@ -177,6 +201,15 @@ chat:
     answer:
       # 拼接进大模型提示词的知识库片段最大字符数；超过后截断，防止提示词过长
       max-context-chars: 12000
+      # 拼接进大模型提示词的估算 token 上限（按 chat.rag.ingest.tokenizer-model 的 tokenizer 估算；与 max-context-chars 同时生效，先触顶者为准）
+      max-context-tokens: 12000
+      # 生成后校验并清理回答中的引用：只保留本次上下文中实际存在的 [docKey#chunkIndex] / [片段N]
+      citation-validation-enabled: true
+      # 答案缓存（默认关闭，评测/调试时建议关闭以观察真实生成耗时和随机性）
+      cache:
+        enabled: false
+        ttl: 10m
+        key-prefix: "langchain4j:rag:answer:v1:"
     # 历史版本保留策略：控制旧版本向量/版本行无限增长（ACTIVE 版本不计入 retention）
     versions:
       # 每篇文档最多保留的历史 ARCHIVED 版本数量；超过后定时任务删除最旧版本的向量和版本行（含对应幂等记录）
